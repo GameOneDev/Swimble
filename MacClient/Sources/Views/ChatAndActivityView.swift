@@ -936,7 +936,7 @@ struct RemoteChatImageView: View {
     @State private var loadedImage: NSImage? = nil
     @State private var isLoading: Bool = true
     @State private var loadFailed: Bool = false
-    private var settings = SettingsState.shared
+    private let settings = SettingsState.shared
     private var blocked: Bool { settings.doNotEmbedExternalImages }
 
     var body: some View {
