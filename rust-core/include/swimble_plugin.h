@@ -412,8 +412,11 @@ typedef struct SwimblePluginV1 {
 	void(SWIMBLE_CALL *on_host_event)(void *user_data, const SwimbleEvent *event);
 	/**
 	 * Called once on plugin-main, after mumble_shutdown, when the plugin is
-	 * disabled. After it returns every host call returns SWIMBLE_DETACHED and no
-	 * more events or sink callbacks arrive. May be NULL.
+	 * disabled. The host is already detached when this is called: every host
+	 * call except host->release returns SWIMBLE_DETACHED (void calls are
+	 * no-ops) and no more events or sink callbacks arrive. Do cleanup that
+	 * needs the host in mumble_shutdown; use this only to free your own state.
+	 * May be NULL.
 	 */
 	void(SWIMBLE_CALL *on_detach)(void *user_data);
 } SwimblePluginV1;
@@ -719,6 +722,9 @@ typedef struct SwimbleChatV1 {
 	/**
 	 * Post a local-only card into the chat of `conn`:
 	 * {"title"?,"tree":{sui/1 document},"reply_to"?}. Not sent to the server.
+	 * Note: the call is validated and accepted, but this version of Swimble
+	 * does not display cards yet, and controls inside a card send no
+	 * SWIMBLE_EV_UI (there is no card UI slot).
 	 */
 	swimble_status_t(SWIMBLE_CALL *post_card)(const void *host, mumble_connection_t conn, SwimbleStr json);
 } SwimbleChatV1;

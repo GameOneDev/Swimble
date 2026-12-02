@@ -114,6 +114,14 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
             if chatMessages.count > limit { chatMessages.removeFirst(chatMessages.count - limit) }
         }
     }
+    /// Plugin message cards (`swimble.chat` `post_card`) by the timestamp of
+    /// their placeholder line in `chatMessages`.
+    public var pluginChatCards: [UInt64: PluginChatCard] = [:]
+    private var lastPluginLineTimestamp: UInt64 = 0
+    /// Rust reports the text it actually sent, after the outgoing plugin
+    /// filters (which may rewrite or drop it), through `onChatMessage` with
+    /// our own session as sender, so the composed text is not echoed locally.
+    static let rustReportsSentChat = true
     public var unreadMessageCount = 0
     public var chatVisible = false
     public func markChatRead() {
@@ -378,6 +386,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         // New session boundary: drop the previous session's IDs and ignore its late callbacks.
         connectionEpoch.bump()
         resetSessionScopedState()
+        client.setPluginConnectionTitle(title: bookmark.name)
 
         client.connect(
             host: bookmark.host,
@@ -445,6 +454,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         self.lastKnownMyChannelId = nil
         self.pendingTargetChannelPath = nil
         pingAllBookmarks()
+        PluginCenter.shared.connectionChanged(store: self)
     }
 
     // MARK: - User Stats
@@ -559,7 +569,10 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     public func sendChatMessage(channelId: UInt32?, message: String) {
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let targetId = channelId ?? selectedChannelId ?? 0
+        // `/name args` lines matching a plugin command never reach the server.
+        if PluginCenter.shared.runChatCommand(store: self, channel: Int32(clamping: targetId), line: message) { return }
         client.sendChatMessage(channelId: targetId, message: message)
+        guard !Self.rustReportsSentChat else { return }
 
         // Append locally for immediate feedback
         let localMsg = ChatMessage(
@@ -579,6 +592,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         let me = users.first { $0.sessionId == mySessionId }
         audioEngine.isMuted = muted || isSelfDeafened || me?.isMuted == true || me?.isSuppressed == true || me?.isDeafened == true || !canSpeak(in: me?.channelId ?? 0)
         client.setSelfMute(muted: muted)
+        pushSelfStateToPlugins()
         EventNotificationManager.shared.dispatch(
             eventName: "You muted/deafened yourself",
             detail: muted ? "You are now muted." : "You are now unmuted.",
@@ -603,6 +617,13 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         } else {
             audioEngine.isMuted = self.isSelfMuted
         }
+        pushSelfStateToPlugins()
+    }
+
+    /// Plugins see one global self mute/deaf: the focused window's.
+    private func pushSelfStateToPlugins() {
+        let focused = GlobalPTT.shared.activeStore
+        if focused === self || focused == nil { HostMirror.shared.pushSelfState(from: self) }
     }
 
     public func toggleSelfMute() {
@@ -640,6 +661,32 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         userLocalMutes[sessionId] = muted
         let effectiveVol: Float = muted ? 0.0 : (userVolumes[sessionId] ?? 1.0)
         client.setUserLocalVolume(sessionId: sessionId, volumeMultiplier: effectiveVol)
+        PluginCenter.shared.localMuteChanged(store: self, session: sessionId, muted: muted)
+    }
+
+    // MARK: - Plugin Chat Lines & Cards
+
+    /// A unique, increasing timestamp so plugin cards can be found by their line.
+    private func nextPluginLineTimestamp() -> UInt64 {
+        let now = UInt64(Date().timeIntervalSince1970 * 1000)
+        lastPluginLineTimestamp = max(now, lastPluginLineTimestamp + 1)
+        return lastPluginLineTimestamp
+    }
+
+    /// A plugin line in this window's chat (Mumble API `log`, server-action attribution).
+    @discardableResult
+    public func appendPluginChatLine(pluginName: String, html: String) -> UInt64 {
+        let timestamp = nextPluginLineTimestamp()
+        chatMessages.append(ChatMessage(senderSession: 0, senderName: pluginName, channelId: selectedChannelId ?? myChannelId,
+                                        recipientSession: nil, htmlBody: html, timestamp: timestamp))
+        return timestamp
+    }
+
+    /// A local-only plugin card; the chat shows its title until a renderer looks it up by timestamp.
+    public func appendPluginChatCard(_ card: PluginChatCard) {
+        let timestamp = appendPluginChatLine(pluginName: card.pluginName, html: (card.title ?? "Message card").htmlEscapedForPlugins)
+        pluginChatCards[timestamp] = card
+        if pluginChatCards.count > 200, let oldest = pluginChatCards.keys.min() { pluginChatCards.removeValue(forKey: oldest) }
     }
 
     // MARK: - Channel & User Administration Actions
@@ -686,7 +733,10 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
 
     public func sendUserMessage(sessionId: UInt32, message: String) {
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        // Plugin commands are not offered here: the command event has no
+        // session target, so a reply would go to the channel, not the PM.
         client.sendUserMessage(sessionId: sessionId, message: message)
+        guard !Self.rustReportsSentChat else { return }
         let localMsg = ChatMessage(
             senderSession: mySessionId ?? 0,
             senderName: activeBookmark?.username ?? "Me",
@@ -1294,6 +1344,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
                     self.audioEngine.isMuted = self.isSelfMuted || self.isSelfDeafened
                 }
                 self.syncAccessTokensToClient()
+                PluginCenter.shared.connectionChanged(store: self)
                 EventNotificationManager.shared.dispatch(
                     eventName: "Connected",
                     detail: "Connected to \(self.activeBookmark?.name ?? "Server")",
@@ -1312,6 +1363,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
                 self.mySessionId = nil
                 self.resetSessionScopedState()
                 self.previouslyLockedChannelIds.removeAll()
+                PluginCenter.shared.connectionChanged(store: self)
                 EventNotificationManager.shared.dispatch(
                     eventName: "Disconnected",
                     detail: "Disconnected from server",
@@ -1530,7 +1582,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         Task { @MainActor [weak self] in
             guard let self = self, epoch == self.connectionEpoch.value else { return }
             if self.ignoredTextMessageUsers.contains(message.senderSession) { return }
-            if message.senderSession == self.mySessionId {
+            if !Self.rustReportsSentChat, message.senderSession == self.mySessionId {
                 if let last = self.chatMessages.last,
                    last.senderSession == message.senderSession && last.htmlBody == message.htmlBody {
                     return

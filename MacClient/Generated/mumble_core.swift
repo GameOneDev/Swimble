@@ -551,6 +551,22 @@ fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
+    typealias FfiType = Int64
+    typealias SwiftType = Int64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int64, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
     typealias FfiType = Float
     typealias SwiftType = Float
@@ -561,6 +577,22 @@ fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
 
     public static func write(_ value: Float, into buf: inout [UInt8]) {
         writeFloat(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
+    typealias FfiType = Double
+    typealias SwiftType = Double
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Double {
+        return try lift(readDouble(&buf))
+    }
+
+    public static func write(_ value: Double, into buf: inout [UInt8]) {
+        writeDouble(&buf, lower(value))
     }
 }
 
@@ -720,6 +752,12 @@ public protocol MumbleClientProtocol: AnyObject, Sendable {
 
     func moveUser(sessionId: UInt32, channelId: UInt32)
 
+    /**
+     * The plugin host's id of the current connection (once the handshake
+     * was sent), for focus tracking and tests.
+     */
+    func pluginConnectionId()  -> Int32?
+
     func positioningDiagnostics()  -> String
 
     /**
@@ -783,6 +821,11 @@ public protocol MumbleClientProtocol: AnyObject, Sendable {
     func setComment(comment: String)
 
     func setLoopbackMode(mode: UInt32)
+
+    /**
+     * Set the window title plugins see for this client's connections.
+     */
+    func setPluginConnectionTitle(title: String)
 
     func setRecordingState(recording: Bool)
 
@@ -1176,6 +1219,19 @@ open func moveUser(sessionId: UInt32, channelId: UInt32)  {try! rustCall() {
 }
 }
 
+    /**
+     * The plugin host's id of the current connection (once the handshake
+     * was sent), for focus tracking and tests.
+     */
+open func pluginConnectionId() -> Int32?  {
+    return try!  FfiConverterOptionInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_mumbleclient_plugin_connection_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
 open func positioningDiagnostics() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -1453,6 +1509,18 @@ open func setLoopbackMode(mode: UInt32)  {try! rustCall() {
 }
 }
 
+    /**
+     * Set the window title plugins see for this client's connections.
+     */
+open func setPluginConnectionTitle(title: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_mumbleclient_set_plugin_connection_title(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(title),uniffiCallStatus
+    )
+}
+}
+
 open func setRecordingState(recording: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_mumble_core_fn_method_mumbleclient_set_recording_state(
@@ -1598,6 +1666,2241 @@ public func FfiConverterTypeMumbleClient_lift(_ handle: UInt64) throws -> Mumble
 #endif
 public func FfiConverterTypeMumbleClient_lower(_ value: MumbleClient) -> UInt64 {
     return FfiConverterTypeMumbleClient.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Swift's handle on the plugin host.
+ */
+public protocol PluginManagerFfiProtocol: AnyObject, Sendable {
+
+    /**
+     * "Use ‹plugin› in this window".
+     */
+    func bindToConnection(key: String, connId: Int32) throws
+
+    /**
+     * Load `plugins.json`, migrate legacy `ClientPreferences.pluginPaths`
+     * and, unless `safe_mode` (Option held at launch), auto-load enabled
+     * plugins (per-plugin failures such as `TrustRequired` go to
+     * `PluginInfo.error` and do not fail bootstrap). Libraries in Mumble's
+     * own plugin folders that have no record yet are added disabled with
+     * `found_in_mumble` set (read-only scan; never auto-enabled). Returns the
+     * plugin list.
+     */
+    func bootstrap(legacyPaths: [String], safeMode: Bool) async throws  -> [PluginInfo]
+
+    /**
+     * A capture stream ended (`status` is a `swimble_status_t`). **STUB**.
+     */
+    func captureEnded(pluginKey: String, stream: UInt64, status: Int32) throws
+
+    /**
+     * A capture stream started. **STUB** (capture service).
+     */
+    func captureStarted(pluginKey: String, stream: UInt64, json: String) throws
+
+    /**
+     * Registered plugin slash commands, for composer autocompletion.
+     */
+    func chatCommands()  -> [ChatCommand]
+
+    /**
+     * Shut a plugin down (it stays mapped; re-enable gets a new id).
+     */
+    func disable(key: String) async throws
+
+    /**
+     * Diagnostics: events dropped because the plugin event queue overflowed.
+     */
+    func droppedEventCount()  -> UInt64
+
+    /**
+     * Load and initialise a plugin. Fails with `TrustRequired(sha256)` when
+     * the library is not trusted for its current hash (first enable or the
+     * file changed); `PluginInfo.signing` then carries the signing identity
+     * for the trust dialog. Legacy positional plugins are registered with
+     * the positional poller.
+     */
+    func enable(key: String) async throws
+
+    /**
+     * Install a `.mumble_plugin` bundle or plain library (extraction,
+     * hashing and a validation load run off the caller's thread).
+     *
+     * Installing a new version of an already installed plugin (same record
+     * key, or same `<slug>/` install folder) updates that record in place:
+     * the user's switches, grants, binding and trust decision are kept (the
+     * new hash needs trusting again), a running instance is disabled and,
+     * if it was enabled, re-enabled from the new files (failures such as
+     * `TrustRequired` go to `PluginInfo.error`), and the old version's
+     * folder is deleted.
+     */
+    func install(path: String) async throws  -> PluginInfo
+
+    /**
+     * Every known plugin (records plus anything loaded without a record).
+     */
+    func listPlugins()  -> [PluginInfo]
+
+    /**
+     * Plugins' global microphone-activation override (read by the audio engine).
+     */
+    func micActivationOverride()  -> Bool
+
+    /**
+     * Answer to `request_permissions`: `granted` are the capabilities the
+     * user granted from that request. They are added to the persisted grants
+     * (and applied live) before the plugin is told. Delivery is **STUB**
+     * (permissions service).
+     */
+    func permissionResult(pluginKey: String, request: UInt64, granted: [String]) throws
+
+    /**
+     * Answer to `show_prompt`. **STUB** (prompts service).
+     */
+    func promptResult(pluginKey: String, request: UInt64, json: String) throws
+
+    /**
+     * Disable and forget a plugin. Files Swimble installed (the
+     * `<slug>/<version>/` folder under the plugins directory) are deleted;
+     * libraries added from elsewhere (or found in Mumble's folders) are
+     * never touched. The library stays mapped until Swimble quits.
+     */
+    func remove(key: String) async throws
+
+    func replaceLocalMutes(connId: Int32, sessions: [UInt32])
+
+    /**
+     * Key event from the focused-window monitor (`kVK_*` code). Delivered to
+     * plugins that opted in to keyboard events.
+     */
+    func reportKeyEvent(kvk: UInt16, pressed: Bool)
+
+    /**
+     * Offer a composer line to plugin commands before sending. Returns true
+     * when a plugin command consumed it (do not send it to the server).
+     */
+    func runChatCommand(connId: Int32, channel: Int32, line: String)  -> Bool
+
+    /**
+     * App moved to foreground/background.
+     */
+    func setAppForeground(foreground: Bool)
+
+    /**
+     * Change the binding policy and follow-focus switch. Non-blocking; an
+     * active plugin is rebound on plugin-main.
+     */
+    func setBinding(key: String, policy: PluginBinding, followFocus: Bool) throws
+
+    /**
+     * Push the current capture devices `[{"id","kind","name"}]` (call again
+     * when devices change). **STUB** (capture service).
+     */
+    func setCaptureDevices(json: String) throws
+
+    /**
+     * Install the Swift delegate (replaces any previous one).
+     */
+    func setDelegate(delegate: PluginUiDelegate)
+
+    /**
+     * The focused server window changed (`None` = no server window focused).
+     */
+    func setFocusedConnection(connId: Int32?)
+
+    /**
+     * Replace the capability grants (names from the ABI, e.g. "ui").
+     * Non-blocking; revoking `multi_connection` downgrades the binding.
+     */
+    func setGrants(key: String, grants: [String]) throws
+
+    func setLocalMute(connId: Int32, session: UInt32, muted: Bool)
+
+    func setPositionalSettings(minDistance: Double, maxDistance: Double, bloom: Double, minVolume: Double)
+
+    func setSafeMode(enabled: Bool)
+
+    func setSelfMuteDeaf(muted: Bool, deafened: Bool)
+
+    /**
+     * Push the user's bindings for a plugin's declared shortcut actions:
+     * `{"action_id":"⌥F5"|null}`. **STUB** (shortcuts service).
+     */
+    func setShortcutBindings(pluginKey: String, json: String) throws
+
+    /**
+     * Per-plugin switches. `keyboard` and `audio_hooks` apply at once;
+     * `positional` and `extension` on next enable.
+     */
+    func setSwitches(key: String, positional: Bool, keyboard: Bool, audioHooks: Bool, `extension`: Bool) throws
+
+    /**
+     * `MUMBLE_TM_*` (0 continuous, 1 voice activation, 2 push-to-talk).
+     */
+    func setTransmissionMode(mode: Int32)
+
+    func setVadThresholds(silence: Double, speech: Double)
+
+    /**
+     * Voice hold in 10 ms frames.
+     */
+    func setVoiceHold(frames: Int64)
+
+    /**
+     * The user edited plugin settings. **STUB** (settings service).
+     */
+    func settingsChanged(pluginKey: String, keys: [String]) throws
+
+    /**
+     * The user edited setting `key` of a plugin in the native settings page:
+     * validate `value_json` against the schema, persist it and notify the
+     * plugin (`SETTINGS_CHANGED`). Swift never writes `settings.json` itself.
+     */
+    func settingsUserSet(pluginKey: String, key: String, valueJson: String) throws
+
+    /**
+     * JSON object of a plugin's stored setting values (for the native
+     * settings page; schema defaults apply to absent keys).
+     */
+    func settingsValues(pluginKey: String) throws  -> String
+
+    /**
+     * A bound plugin shortcut was pressed/released. **STUB** (shortcuts service).
+     */
+    func shortcutPressed(pluginKey: String, action: String, pressed: Bool) throws
+
+    /**
+     * Visibility/size of a video surface. **STUB** (video service).
+     */
+    func surfaceVisibility(pluginKey: String, surface: UInt64, visible: Bool, width: UInt32, height: UInt32, scale: Double) throws
+
+    /**
+     * Trust the library with this sha256 (from the trust dialog).
+     */
+    func trust(key: String, sha256: String) throws
+
+    /**
+     * User interaction with a plugin `sui` tree. **STUB** (ui service).
+     */
+    func uiEvent(pluginKey: String, json: String) throws
+
+    /**
+     * Every stored `sui/1` tree of a plugin, so views created after the
+     * tree was pushed (or before `set_delegate`) can render it.
+     */
+    func uiSnapshot(pluginKey: String)  -> [UiTree]
+
+}
+/**
+ * Swift's handle on the plugin host.
+ */
+open class PluginManagerFfi: PluginManagerFfiProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_mumble_core_fn_clone_pluginmanagerffi(self.handle, $0) }
+    }
+public convenience init() {
+    let handle =
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_constructor_pluginmanagerffi_new(uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_mumble_core_fn_free_pluginmanagerffi(handle, $0) }
+    }
+
+
+
+
+    /**
+     * "Use ‹plugin› in this window".
+     */
+open func bindToConnection(key: String, connId: Int32)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_bind_to_connection(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),
+        FfiConverterInt32.lower(connId),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Load `plugins.json`, migrate legacy `ClientPreferences.pluginPaths`
+     * and, unless `safe_mode` (Option held at launch), auto-load enabled
+     * plugins (per-plugin failures such as `TrustRequired` go to
+     * `PluginInfo.error` and do not fail bootstrap). Libraries in Mumble's
+     * own plugin folders that have no record yet are added disabled with
+     * `found_in_mumble` set (read-only scan; never auto-enabled). Returns the
+     * plugin list.
+     */
+open func bootstrap(legacyPaths: [String], safeMode: Bool)async throws  -> [PluginInfo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mumble_core_fn_method_pluginmanagerffi_bootstrap(
+                        self.uniffiCloneHandle(),FfiConverterSequenceString.lower(legacyPaths),FfiConverterBool.lower(safeMode)
+                )
+            },
+            pollFunc: ffi_mumble_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_mumble_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_mumble_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypePluginInfo.lift,
+            errorHandler: FfiConverterTypePluginError_lift
+        )
+}
+
+    /**
+     * A capture stream ended (`status` is a `swimble_status_t`). **STUB**.
+     */
+open func captureEnded(pluginKey: String, stream: UInt64, status: Int32)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_capture_ended(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(stream),
+        FfiConverterInt32.lower(status),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * A capture stream started. **STUB** (capture service).
+     */
+open func captureStarted(pluginKey: String, stream: UInt64, json: String)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_capture_started(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(stream),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Registered plugin slash commands, for composer autocompletion.
+     */
+open func chatCommands() -> [ChatCommand]  {
+    return try!  FfiConverterSequenceTypeChatCommand.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_chat_commands(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Shut a plugin down (it stays mapped; re-enable gets a new id).
+     */
+open func disable(key: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mumble_core_fn_method_pluginmanagerffi_disable(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(key)
+                )
+            },
+            pollFunc: ffi_mumble_core_rust_future_poll_void,
+            completeFunc: ffi_mumble_core_rust_future_complete_void,
+            freeFunc: ffi_mumble_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePluginError_lift
+        )
+}
+
+    /**
+     * Diagnostics: events dropped because the plugin event queue overflowed.
+     */
+open func droppedEventCount() -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_dropped_event_count(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Load and initialise a plugin. Fails with `TrustRequired(sha256)` when
+     * the library is not trusted for its current hash (first enable or the
+     * file changed); `PluginInfo.signing` then carries the signing identity
+     * for the trust dialog. Legacy positional plugins are registered with
+     * the positional poller.
+     */
+open func enable(key: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mumble_core_fn_method_pluginmanagerffi_enable(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(key)
+                )
+            },
+            pollFunc: ffi_mumble_core_rust_future_poll_void,
+            completeFunc: ffi_mumble_core_rust_future_complete_void,
+            freeFunc: ffi_mumble_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePluginError_lift
+        )
+}
+
+    /**
+     * Install a `.mumble_plugin` bundle or plain library (extraction,
+     * hashing and a validation load run off the caller's thread).
+     *
+     * Installing a new version of an already installed plugin (same record
+     * key, or same `<slug>/` install folder) updates that record in place:
+     * the user's switches, grants, binding and trust decision are kept (the
+     * new hash needs trusting again), a running instance is disabled and,
+     * if it was enabled, re-enabled from the new files (failures such as
+     * `TrustRequired` go to `PluginInfo.error`), and the old version's
+     * folder is deleted.
+     */
+open func install(path: String)async throws  -> PluginInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mumble_core_fn_method_pluginmanagerffi_install(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_mumble_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_mumble_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_mumble_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePluginInfo_lift,
+            errorHandler: FfiConverterTypePluginError_lift
+        )
+}
+
+    /**
+     * Every known plugin (records plus anything loaded without a record).
+     */
+open func listPlugins() -> [PluginInfo]  {
+    return try!  FfiConverterSequenceTypePluginInfo.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_list_plugins(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Plugins' global microphone-activation override (read by the audio engine).
+     */
+open func micActivationOverride() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_mic_activation_override(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Answer to `request_permissions`: `granted` are the capabilities the
+     * user granted from that request. They are added to the persisted grants
+     * (and applied live) before the plugin is told. Delivery is **STUB**
+     * (permissions service).
+     */
+open func permissionResult(pluginKey: String, request: UInt64, granted: [String])throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_permission_result(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(request),
+        FfiConverterSequenceString.lower(granted),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Answer to `show_prompt`. **STUB** (prompts service).
+     */
+open func promptResult(pluginKey: String, request: UInt64, json: String)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_prompt_result(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(request),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Disable and forget a plugin. Files Swimble installed (the
+     * `<slug>/<version>/` folder under the plugins directory) are deleted;
+     * libraries added from elsewhere (or found in Mumble's folders) are
+     * never touched. The library stays mapped until Swimble quits.
+     */
+open func remove(key: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mumble_core_fn_method_pluginmanagerffi_remove(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(key)
+                )
+            },
+            pollFunc: ffi_mumble_core_rust_future_poll_void,
+            completeFunc: ffi_mumble_core_rust_future_complete_void,
+            freeFunc: ffi_mumble_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePluginError_lift
+        )
+}
+
+open func replaceLocalMutes(connId: Int32, sessions: [UInt32])  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_replace_local_mutes(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(connId),
+        FfiConverterSequenceUInt32.lower(sessions),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Key event from the focused-window monitor (`kVK_*` code). Delivered to
+     * plugins that opted in to keyboard events.
+     */
+open func reportKeyEvent(kvk: UInt16, pressed: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_report_key_event(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt16.lower(kvk),
+        FfiConverterBool.lower(pressed),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Offer a composer line to plugin commands before sending. Returns true
+     * when a plugin command consumed it (do not send it to the server).
+     */
+open func runChatCommand(connId: Int32, channel: Int32, line: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_run_chat_command(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(connId),
+        FfiConverterInt32.lower(channel),
+        FfiConverterString.lower(line),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * App moved to foreground/background.
+     */
+open func setAppForeground(foreground: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_app_foreground(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(foreground),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Change the binding policy and follow-focus switch. Non-blocking; an
+     * active plugin is rebound on plugin-main.
+     */
+open func setBinding(key: String, policy: PluginBinding, followFocus: Bool)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_binding(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),
+        FfiConverterTypePluginBinding_lower(policy),
+        FfiConverterBool.lower(followFocus),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Push the current capture devices `[{"id","kind","name"}]` (call again
+     * when devices change). **STUB** (capture service).
+     */
+open func setCaptureDevices(json: String)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_capture_devices(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Install the Swift delegate (replaces any previous one).
+     */
+open func setDelegate(delegate: PluginUiDelegate)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_delegate(
+            self.uniffiCloneHandle(),
+        FfiConverterTypePluginUiDelegate_lower(delegate),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * The focused server window changed (`None` = no server window focused).
+     */
+open func setFocusedConnection(connId: Int32?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_focused_connection(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionInt32.lower(connId),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Replace the capability grants (names from the ABI, e.g. "ui").
+     * Non-blocking; revoking `multi_connection` downgrades the binding.
+     */
+open func setGrants(key: String, grants: [String])throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_grants(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),
+        FfiConverterSequenceString.lower(grants),uniffiCallStatus
+    )
+}
+}
+
+open func setLocalMute(connId: Int32, session: UInt32, muted: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_local_mute(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(connId),
+        FfiConverterUInt32.lower(session),
+        FfiConverterBool.lower(muted),uniffiCallStatus
+    )
+}
+}
+
+open func setPositionalSettings(minDistance: Double, maxDistance: Double, bloom: Double, minVolume: Double)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_positional_settings(
+            self.uniffiCloneHandle(),
+        FfiConverterDouble.lower(minDistance),
+        FfiConverterDouble.lower(maxDistance),
+        FfiConverterDouble.lower(bloom),
+        FfiConverterDouble.lower(minVolume),uniffiCallStatus
+    )
+}
+}
+
+open func setSafeMode(enabled: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_safe_mode(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+
+open func setSelfMuteDeaf(muted: Bool, deafened: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_self_mute_deaf(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(muted),
+        FfiConverterBool.lower(deafened),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Push the user's bindings for a plugin's declared shortcut actions:
+     * `{"action_id":"⌥F5"|null}`. **STUB** (shortcuts service).
+     */
+open func setShortcutBindings(pluginKey: String, json: String)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_shortcut_bindings(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Per-plugin switches. `keyboard` and `audio_hooks` apply at once;
+     * `positional` and `extension` on next enable.
+     */
+open func setSwitches(key: String, positional: Bool, keyboard: Bool, audioHooks: Bool, `extension`: Bool)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_switches(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),
+        FfiConverterBool.lower(positional),
+        FfiConverterBool.lower(keyboard),
+        FfiConverterBool.lower(audioHooks),
+        FfiConverterBool.lower(`extension`),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * `MUMBLE_TM_*` (0 continuous, 1 voice activation, 2 push-to-talk).
+     */
+open func setTransmissionMode(mode: Int32)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_transmission_mode(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(mode),uniffiCallStatus
+    )
+}
+}
+
+open func setVadThresholds(silence: Double, speech: Double)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_vad_thresholds(
+            self.uniffiCloneHandle(),
+        FfiConverterDouble.lower(silence),
+        FfiConverterDouble.lower(speech),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Voice hold in 10 ms frames.
+     */
+open func setVoiceHold(frames: Int64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_set_voice_hold(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(frames),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * The user edited plugin settings. **STUB** (settings service).
+     */
+open func settingsChanged(pluginKey: String, keys: [String])throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_settings_changed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterSequenceString.lower(keys),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * The user edited setting `key` of a plugin in the native settings page:
+     * validate `value_json` against the schema, persist it and notify the
+     * plugin (`SETTINGS_CHANGED`). Swift never writes `settings.json` itself.
+     */
+open func settingsUserSet(pluginKey: String, key: String, valueJson: String)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_settings_user_set(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(key),
+        FfiConverterString.lower(valueJson),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * JSON object of a plugin's stored setting values (for the native
+     * settings page; schema defaults apply to absent keys).
+     */
+open func settingsValues(pluginKey: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_settings_values(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * A bound plugin shortcut was pressed/released. **STUB** (shortcuts service).
+     */
+open func shortcutPressed(pluginKey: String, action: String, pressed: Bool)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_shortcut_pressed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(action),
+        FfiConverterBool.lower(pressed),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Visibility/size of a video surface. **STUB** (video service).
+     */
+open func surfaceVisibility(pluginKey: String, surface: UInt64, visible: Bool, width: UInt32, height: UInt32, scale: Double)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_surface_visibility(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(surface),
+        FfiConverterBool.lower(visible),
+        FfiConverterUInt32.lower(width),
+        FfiConverterUInt32.lower(height),
+        FfiConverterDouble.lower(scale),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Trust the library with this sha256 (from the trust dialog).
+     */
+open func trust(key: String, sha256: String)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_trust(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),
+        FfiConverterString.lower(sha256),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * User interaction with a plugin `sui` tree. **STUB** (ui service).
+     */
+open func uiEvent(pluginKey: String, json: String)throws   {try rustCallWithError(FfiConverterTypePluginError_lift) {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_ui_event(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Every stored `sui/1` tree of a plugin, so views created after the
+     * tree was pushed (or before `set_delegate`) can render it.
+     */
+open func uiSnapshot(pluginKey: String) -> [UiTree]  {
+    return try!  FfiConverterSequenceTypeUiTree.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginmanagerffi_ui_snapshot(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),uniffiCallStatus
+    )
+})
+}
+
+
+
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePluginManagerFfi: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = PluginManagerFfi
+
+    public static func lift(_ handle: UInt64) throws -> PluginManagerFfi {
+        return PluginManagerFfi(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: PluginManagerFfi) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PluginManagerFfi {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: PluginManagerFfi, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginManagerFfi_lift(_ handle: UInt64) throws -> PluginManagerFfi {
+    return try FfiConverterTypePluginManagerFfi.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginManagerFfi_lower(_ value: PluginManagerFfi) -> UInt64 {
+    return FfiConverterTypePluginManagerFfi.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Implemented by Swift. All methods must return promptly; long work is
+ * dispatched to the MainActor/background by the Swift side.
+ */
+public protocol PluginUiDelegate: AnyObject, Sendable {
+
+    /**
+     * The plugin list or a plugin's state changed; call `list_plugins`.
+     */
+    func pluginsChanged()
+
+    /**
+     * A `sui/1` tree for `slot` changed (`json` empty = removed).
+     */
+    func uiTreeChanged(pluginKey: String, slot: String, json: String)
+
+    /**
+     * Open/raise a plugin window whose tree lives in `window:<window_id>`.
+     */
+    func openWindow(pluginKey: String, windowId: String, optionsJson: String)
+
+    func closeWindow(pluginKey: String, windowId: String)
+
+    /**
+     * Present a "‹Plugin› asks" sheet; answer via `prompt_result`.
+     */
+    func showPrompt(pluginKey: String, request: UInt64, json: String)
+
+    func cancelPrompt(pluginKey: String, request: UInt64)
+
+    func postNotification(pluginKey: String, json: String)
+
+    /**
+     * A plugin line in the chat of `conn` (Mumble API `log`; -1 = focused window).
+     */
+    func postChatLine(conn: Int32, pluginKey: String, html: String)
+
+    /**
+     * A local-only card in the chat of `conn`.
+     */
+    func postChatCard(conn: Int32, pluginKey: String, json: String)
+
+    /**
+     * Mumble API `playSample` through SoundManager; false if not playable.
+     */
+    func playSample(path: String, volume: Float)  -> Bool
+
+    /**
+     * Keychain read (secrets live in Swift).
+     */
+    func keychainGet(service: String, account: String)  -> String?
+
+    /**
+     * Keychain write; `None` deletes. Returns success.
+     */
+    func keychainSet(service: String, account: String, value: String?)  -> Bool
+
+    /**
+     * `SecStaticCode` signing identity of a file, if signed and valid.
+     */
+    func verifyCodeSignature(path: String)  -> String?
+
+    /**
+     * Write-back of a Swift-owned value requested by a plugin. Keys:
+     * `self_mute`, `self_deaf`, `transmission_mode` (MUMBLE_TM_*),
+     * `local_mute` (`{"conn","session","muted"}`), `mic_activation_override`,
+     * `mumble_setting:<MUMBLE_SK_*>`. `value_json` is JSON. Swift echoes the
+     * result through the mirror setters.
+     */
+    func applySetting(key: String, valueJson: String)
+
+    /**
+     * The settings schema of a plugin changed (native settings page).
+     */
+    func settingsSchemaChanged(pluginKey: String, json: String)
+
+    /**
+     * The declared shortcut actions of a plugin changed.
+     */
+    func shortcutsChanged(pluginKey: String, json: String)
+
+    /**
+     * Start a capture stream for a plugin (screen/window/camera/system audio).
+     */
+    func captureRequest(pluginKey: String, stream: UInt64, json: String)
+
+    func captureStop(pluginKey: String, stream: UInt64)
+
+    /**
+     * Show/hide the "‹Plugin›: sharing \[Stop\]" chip.
+     */
+    func setCaptureChip(pluginKey: String, json: String, active: Bool)
+
+    func surfaceCreated(pluginKey: String, surface: UInt64, conn: Int32, json: String)
+
+    func surfaceEnded(pluginKey: String, surface: UInt64)
+
+    /**
+     * A plugin performed a server action (UI attribution).
+     */
+    func pluginActionAttributed(pluginKey: String, conn: Int32, summary: String)
+
+    /**
+     * Open an http(s)/mailto URL. Returns success.
+     */
+    func openUrl(url: String)  -> Bool
+
+    /**
+     * The set of plugin composer commands changed; call `chat_commands`.
+     */
+    func chatCommandsChanged()
+
+    /**
+     * A plugin asks to be used in the window of `conn` ("Use ‹plugin› in
+     * this window"). On consent call `bind_to_connection`; declining needs
+     * no answer.
+     */
+    func requestBind(pluginKey: String, conn: Int32)
+
+    /**
+     * A plugin asks for more capabilities (names from the ABI). Show the
+     * permission sheet with `reason`; answer with `permission_result` and the
+     * same `request`.
+     */
+    func requestPermissions(pluginKey: String, request: UInt64, caps: [String], reason: String)
+
+}
+/**
+ * Implemented by Swift. All methods must return promptly; long work is
+ * dispatched to the MainActor/background by the Swift side.
+ */
+open class PluginUiDelegateImpl: PluginUiDelegate, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_mumble_core_fn_clone_pluginuidelegate(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_mumble_core_fn_free_pluginuidelegate(handle, $0) }
+    }
+
+
+
+
+    /**
+     * The plugin list or a plugin's state changed; call `list_plugins`.
+     */
+open func pluginsChanged()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_plugins_changed(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * A `sui/1` tree for `slot` changed (`json` empty = removed).
+     */
+open func uiTreeChanged(pluginKey: String, slot: String, json: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_ui_tree_changed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(slot),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Open/raise a plugin window whose tree lives in `window:<window_id>`.
+     */
+open func openWindow(pluginKey: String, windowId: String, optionsJson: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_open_window(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(windowId),
+        FfiConverterString.lower(optionsJson),uniffiCallStatus
+    )
+}
+}
+
+open func closeWindow(pluginKey: String, windowId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_close_window(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(windowId),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Present a "‹Plugin› asks" sheet; answer via `prompt_result`.
+     */
+open func showPrompt(pluginKey: String, request: UInt64, json: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_show_prompt(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(request),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+open func cancelPrompt(pluginKey: String, request: UInt64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_cancel_prompt(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(request),uniffiCallStatus
+    )
+}
+}
+
+open func postNotification(pluginKey: String, json: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_post_notification(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * A plugin line in the chat of `conn` (Mumble API `log`; -1 = focused window).
+     */
+open func postChatLine(conn: Int32, pluginKey: String, html: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_post_chat_line(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(conn),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(html),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * A local-only card in the chat of `conn`.
+     */
+open func postChatCard(conn: Int32, pluginKey: String, json: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_post_chat_card(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(conn),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Mumble API `playSample` through SoundManager; false if not playable.
+     */
+open func playSample(path: String, volume: Float) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_play_sample(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),
+        FfiConverterFloat.lower(volume),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Keychain read (secrets live in Swift).
+     */
+open func keychainGet(service: String, account: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_keychain_get(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(service),
+        FfiConverterString.lower(account),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Keychain write; `None` deletes. Returns success.
+     */
+open func keychainSet(service: String, account: String, value: String?) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_keychain_set(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(service),
+        FfiConverterString.lower(account),
+        FfiConverterOptionString.lower(value),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * `SecStaticCode` signing identity of a file, if signed and valid.
+     */
+open func verifyCodeSignature(path: String) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_verify_code_signature(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Write-back of a Swift-owned value requested by a plugin. Keys:
+     * `self_mute`, `self_deaf`, `transmission_mode` (MUMBLE_TM_*),
+     * `local_mute` (`{"conn","session","muted"}`), `mic_activation_override`,
+     * `mumble_setting:<MUMBLE_SK_*>`. `value_json` is JSON. Swift echoes the
+     * result through the mirror setters.
+     */
+open func applySetting(key: String, valueJson: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_apply_setting(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),
+        FfiConverterString.lower(valueJson),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * The settings schema of a plugin changed (native settings page).
+     */
+open func settingsSchemaChanged(pluginKey: String, json: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_settings_schema_changed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * The declared shortcut actions of a plugin changed.
+     */
+open func shortcutsChanged(pluginKey: String, json: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_shortcuts_changed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Start a capture stream for a plugin (screen/window/camera/system audio).
+     */
+open func captureRequest(pluginKey: String, stream: UInt64, json: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_capture_request(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(stream),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+open func captureStop(pluginKey: String, stream: UInt64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_capture_stop(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(stream),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Show/hide the "‹Plugin›: sharing \[Stop\]" chip.
+     */
+open func setCaptureChip(pluginKey: String, json: String, active: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_set_capture_chip(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterString.lower(json),
+        FfiConverterBool.lower(active),uniffiCallStatus
+    )
+}
+}
+
+open func surfaceCreated(pluginKey: String, surface: UInt64, conn: Int32, json: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_surface_created(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(surface),
+        FfiConverterInt32.lower(conn),
+        FfiConverterString.lower(json),uniffiCallStatus
+    )
+}
+}
+
+open func surfaceEnded(pluginKey: String, surface: UInt64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_surface_ended(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(surface),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * A plugin performed a server action (UI attribution).
+     */
+open func pluginActionAttributed(pluginKey: String, conn: Int32, summary: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_plugin_action_attributed(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterInt32.lower(conn),
+        FfiConverterString.lower(summary),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * Open an http(s)/mailto URL. Returns success.
+     */
+open func openUrl(url: String) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_open_url(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(url),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * The set of plugin composer commands changed; call `chat_commands`.
+     */
+open func chatCommandsChanged()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_chat_commands_changed(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * A plugin asks to be used in the window of `conn` ("Use ‹plugin› in
+     * this window"). On consent call `bind_to_connection`; declining needs
+     * no answer.
+     */
+open func requestBind(pluginKey: String, conn: Int32)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_request_bind(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterInt32.lower(conn),uniffiCallStatus
+    )
+}
+}
+
+    /**
+     * A plugin asks for more capabilities (names from the ABI). Show the
+     * permission sheet with `reason`; answer with `permission_result` and the
+     * same `request`.
+     */
+open func requestPermissions(pluginKey: String, request: UInt64, caps: [String], reason: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_pluginuidelegate_request_permissions(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginKey),
+        FfiConverterUInt64.lower(request),
+        FfiConverterSequenceString.lower(caps),
+        FfiConverterString.lower(reason),uniffiCallStatus
+    )
+}
+}
+
+
+
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfacePluginUiDelegate {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfacePluginUiDelegate = UniffiVTableCallbackInterfacePluginUiDelegate(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypePluginUiDelegate.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface PluginUiDelegate: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypePluginUiDelegate.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface PluginUiDelegate: handle missing in uniffiClone")
+            }
+        },
+        pluginsChanged: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.pluginsChanged(
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uiTreeChanged: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            slot: RustBuffer,
+            json: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.uiTreeChanged(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     slot: try FfiConverterString.lift(slot),
+                     json: try FfiConverterString.lift(json)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        openWindow: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            windowId: RustBuffer,
+            optionsJson: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.openWindow(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     windowId: try FfiConverterString.lift(windowId),
+                     optionsJson: try FfiConverterString.lift(optionsJson)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        closeWindow: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            windowId: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.closeWindow(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     windowId: try FfiConverterString.lift(windowId)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        showPrompt: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            request: UInt64,
+            json: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.showPrompt(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     request: try FfiConverterUInt64.lift(request),
+                     json: try FfiConverterString.lift(json)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        cancelPrompt: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            request: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.cancelPrompt(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     request: try FfiConverterUInt64.lift(request)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        postNotification: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            json: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.postNotification(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     json: try FfiConverterString.lift(json)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        postChatLine: { (
+            uniffiHandle: UInt64,
+            conn: Int32,
+            pluginKey: RustBuffer,
+            html: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.postChatLine(
+                     conn: try FfiConverterInt32.lift(conn),
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     html: try FfiConverterString.lift(html)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        postChatCard: { (
+            uniffiHandle: UInt64,
+            conn: Int32,
+            pluginKey: RustBuffer,
+            json: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.postChatCard(
+                     conn: try FfiConverterInt32.lift(conn),
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     json: try FfiConverterString.lift(json)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        playSample: { (
+            uniffiHandle: UInt64,
+            path: RustBuffer,
+            volume: Float,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.playSample(
+                     path: try FfiConverterString.lift(path),
+                     volume: try FfiConverterFloat.lift(volume)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        keychainGet: { (
+            uniffiHandle: UInt64,
+            service: RustBuffer,
+            account: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> String? in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.keychainGet(
+                     service: try FfiConverterString.lift(service),
+                     account: try FfiConverterString.lift(account)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionString.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        keychainSet: { (
+            uniffiHandle: UInt64,
+            service: RustBuffer,
+            account: RustBuffer,
+            value: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.keychainSet(
+                     service: try FfiConverterString.lift(service),
+                     account: try FfiConverterString.lift(account),
+                     value: try FfiConverterOptionString.lift(value)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        verifyCodeSignature: { (
+            uniffiHandle: UInt64,
+            path: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> String? in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.verifyCodeSignature(
+                     path: try FfiConverterString.lift(path)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionString.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        applySetting: { (
+            uniffiHandle: UInt64,
+            key: RustBuffer,
+            valueJson: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.applySetting(
+                     key: try FfiConverterString.lift(key),
+                     valueJson: try FfiConverterString.lift(valueJson)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        settingsSchemaChanged: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            json: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.settingsSchemaChanged(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     json: try FfiConverterString.lift(json)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        shortcutsChanged: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            json: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.shortcutsChanged(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     json: try FfiConverterString.lift(json)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        captureRequest: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            stream: UInt64,
+            json: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.captureRequest(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     stream: try FfiConverterUInt64.lift(stream),
+                     json: try FfiConverterString.lift(json)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        captureStop: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            stream: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.captureStop(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     stream: try FfiConverterUInt64.lift(stream)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        setCaptureChip: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            json: RustBuffer,
+            active: Int8,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.setCaptureChip(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     json: try FfiConverterString.lift(json),
+                     active: try FfiConverterBool.lift(active)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        surfaceCreated: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            surface: UInt64,
+            conn: Int32,
+            json: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.surfaceCreated(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     surface: try FfiConverterUInt64.lift(surface),
+                     conn: try FfiConverterInt32.lift(conn),
+                     json: try FfiConverterString.lift(json)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        surfaceEnded: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            surface: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.surfaceEnded(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     surface: try FfiConverterUInt64.lift(surface)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        pluginActionAttributed: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            conn: Int32,
+            summary: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.pluginActionAttributed(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     conn: try FfiConverterInt32.lift(conn),
+                     summary: try FfiConverterString.lift(summary)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        openUrl: { (
+            uniffiHandle: UInt64,
+            url: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<Int8>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> Bool in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.openUrl(
+                     url: try FfiConverterString.lift(url)
+                )
+            }
+
+
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterBool.lower($0) }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        chatCommandsChanged: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.chatCommandsChanged(
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        requestBind: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            conn: Int32,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.requestBind(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     conn: try FfiConverterInt32.lift(conn)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        requestPermissions: { (
+            uniffiHandle: UInt64,
+            pluginKey: RustBuffer,
+            request: UInt64,
+            caps: RustBuffer,
+            reason: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypePluginUiDelegate.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.requestPermissions(
+                     pluginKey: try FfiConverterString.lift(pluginKey),
+                     request: try FfiConverterUInt64.lift(request),
+                     caps: try FfiConverterSequenceString.lift(caps),
+                     reason: try FfiConverterString.lift(reason)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfacePluginUiDelegate> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfacePluginUiDelegate>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitPluginUiDelegate() {
+    uniffi_mumble_core_fn_init_callback_vtable_pluginuidelegate(UniffiCallbackInterfacePluginUiDelegate.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePluginUiDelegate: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<PluginUiDelegate>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = PluginUiDelegate
+
+    public static func lift(_ handle: UInt64) throws -> PluginUiDelegate {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return PluginUiDelegateImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: PluginUiDelegate) -> UInt64 {
+         if let rustImpl = value as? PluginUiDelegateImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PluginUiDelegate {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: PluginUiDelegate, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginUiDelegate_lift(_ handle: UInt64) throws -> PluginUiDelegate {
+    return try FfiConverterTypePluginUiDelegate.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginUiDelegate_lower(_ value: PluginUiDelegate) -> UInt64 {
+    return FfiConverterTypePluginUiDelegate.lower(value)
 }
 
 
@@ -2051,6 +4354,75 @@ public func FfiConverterTypeChannelInfo_lower(_ value: ChannelInfo) -> RustBuffe
 }
 
 
+/**
+ * A composer slash command registered by a plugin (`swimble.chat`).
+ */
+public struct ChatCommand: Equatable, Hashable {
+    public var pluginKey: String
+    public var name: String
+    public var summary: String
+    public var usage: String
+    public var completions: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pluginKey: String, name: String, summary: String, usage: String, completions: [String]) {
+        self.pluginKey = pluginKey
+        self.name = name
+        self.summary = summary
+        self.usage = usage
+        self.completions = completions
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ChatCommand: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeChatCommand: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChatCommand {
+        return
+            try ChatCommand(
+                pluginKey: FfiConverterString.read(from: &buf),
+                name: FfiConverterString.read(from: &buf),
+                summary: FfiConverterString.read(from: &buf),
+                usage: FfiConverterString.read(from: &buf),
+                completions: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ChatCommand, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.pluginKey, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.summary, into: &buf)
+        FfiConverterString.write(value.usage, into: &buf)
+        FfiConverterSequenceString.write(value.completions, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChatCommand_lift(_ buf: RustBuffer) throws -> ChatCommand {
+    return try FfiConverterTypeChatCommand.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChatCommand_lower(_ value: ChatCommand) -> RustBuffer {
+    return FfiConverterTypeChatCommand.lower(value)
+}
+
+
 public struct ChatMessage: Equatable, Hashable {
     public var senderSession: UInt32
     public var senderName: String
@@ -2234,6 +4606,199 @@ public func FfiConverterTypePacketStats_lift(_ buf: RustBuffer) throws -> Packet
 #endif
 public func FfiConverterTypePacketStats_lower(_ value: PacketStats) -> RustBuffer {
     return FfiConverterTypePacketStats.lower(value)
+}
+
+
+/**
+ * Everything the Plugins tab shows about one plugin.
+ */
+public struct PluginInfo: Equatable, Hashable {
+    public var key: String
+    public var name: String
+    public var version: String?
+    public var author: String?
+    public var description: String?
+    public var path: String
+    public var enabled: Bool
+    public var loaded: Bool
+    /**
+     * Negotiated/requested Mumble API version, e.g. "1.2.0".
+     */
+    public var apiVersion: String?
+    public var kind: PluginApiKind
+    /**
+     * Mumble features: "positional", "audio".
+     */
+    public var features: [String]
+    public var requestedCaps: [String]
+    public var grantedCaps: [String]
+    public var positional: Bool
+    public var keyboard: Bool
+    public var audioHooks: Bool
+    public var extensionEnabled: Bool
+    public var binding: PluginBinding
+    public var followFocus: Bool
+    /**
+     * Bound connection id, if any.
+     */
+    public var boundConnection: Int32?
+    public var error: String?
+    public var foundInMumble: Bool
+    public var sha256: String?
+    public var trusted: Bool
+    /**
+     * Trusted before for a different SHA-256: the library changed since.
+     */
+    public var trustOutdated: Bool
+    /**
+     * Code-signing identity as reported by `verify_code_signature`.
+     */
+    public var signing: String?
+    /**
+     * `<update url>` from the bundle manifest.
+     */
+    public var updateUrl: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(key: String, name: String, version: String?, author: String?, description: String?, path: String, enabled: Bool, loaded: Bool,
+        /**
+         * Negotiated/requested Mumble API version, e.g. "1.2.0".
+         */apiVersion: String?, kind: PluginApiKind,
+        /**
+         * Mumble features: "positional", "audio".
+         */features: [String], requestedCaps: [String], grantedCaps: [String], positional: Bool, keyboard: Bool, audioHooks: Bool, extensionEnabled: Bool, binding: PluginBinding, followFocus: Bool,
+        /**
+         * Bound connection id, if any.
+         */boundConnection: Int32?, error: String?, foundInMumble: Bool, sha256: String?, trusted: Bool,
+        /**
+         * Trusted before for a different SHA-256: the library changed since.
+         */trustOutdated: Bool,
+        /**
+         * Code-signing identity as reported by `verify_code_signature`.
+         */signing: String?,
+        /**
+         * `<update url>` from the bundle manifest.
+         */updateUrl: String?) {
+        self.key = key
+        self.name = name
+        self.version = version
+        self.author = author
+        self.description = description
+        self.path = path
+        self.enabled = enabled
+        self.loaded = loaded
+        self.apiVersion = apiVersion
+        self.kind = kind
+        self.features = features
+        self.requestedCaps = requestedCaps
+        self.grantedCaps = grantedCaps
+        self.positional = positional
+        self.keyboard = keyboard
+        self.audioHooks = audioHooks
+        self.extensionEnabled = extensionEnabled
+        self.binding = binding
+        self.followFocus = followFocus
+        self.boundConnection = boundConnection
+        self.error = error
+        self.foundInMumble = foundInMumble
+        self.sha256 = sha256
+        self.trusted = trusted
+        self.trustOutdated = trustOutdated
+        self.signing = signing
+        self.updateUrl = updateUrl
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PluginInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePluginInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PluginInfo {
+        return
+            try PluginInfo(
+                key: FfiConverterString.read(from: &buf),
+                name: FfiConverterString.read(from: &buf),
+                version: FfiConverterOptionString.read(from: &buf),
+                author: FfiConverterOptionString.read(from: &buf),
+                description: FfiConverterOptionString.read(from: &buf),
+                path: FfiConverterString.read(from: &buf),
+                enabled: FfiConverterBool.read(from: &buf),
+                loaded: FfiConverterBool.read(from: &buf),
+                apiVersion: FfiConverterOptionString.read(from: &buf),
+                kind: FfiConverterTypePluginApiKind.read(from: &buf),
+                features: FfiConverterSequenceString.read(from: &buf),
+                requestedCaps: FfiConverterSequenceString.read(from: &buf),
+                grantedCaps: FfiConverterSequenceString.read(from: &buf),
+                positional: FfiConverterBool.read(from: &buf),
+                keyboard: FfiConverterBool.read(from: &buf),
+                audioHooks: FfiConverterBool.read(from: &buf),
+                extensionEnabled: FfiConverterBool.read(from: &buf),
+                binding: FfiConverterTypePluginBinding.read(from: &buf),
+                followFocus: FfiConverterBool.read(from: &buf),
+                boundConnection: FfiConverterOptionInt32.read(from: &buf),
+                error: FfiConverterOptionString.read(from: &buf),
+                foundInMumble: FfiConverterBool.read(from: &buf),
+                sha256: FfiConverterOptionString.read(from: &buf),
+                trusted: FfiConverterBool.read(from: &buf),
+                trustOutdated: FfiConverterBool.read(from: &buf),
+                signing: FfiConverterOptionString.read(from: &buf),
+                updateUrl: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PluginInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.key, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.version, into: &buf)
+        FfiConverterOptionString.write(value.author, into: &buf)
+        FfiConverterOptionString.write(value.description, into: &buf)
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterBool.write(value.loaded, into: &buf)
+        FfiConverterOptionString.write(value.apiVersion, into: &buf)
+        FfiConverterTypePluginApiKind.write(value.kind, into: &buf)
+        FfiConverterSequenceString.write(value.features, into: &buf)
+        FfiConverterSequenceString.write(value.requestedCaps, into: &buf)
+        FfiConverterSequenceString.write(value.grantedCaps, into: &buf)
+        FfiConverterBool.write(value.positional, into: &buf)
+        FfiConverterBool.write(value.keyboard, into: &buf)
+        FfiConverterBool.write(value.audioHooks, into: &buf)
+        FfiConverterBool.write(value.extensionEnabled, into: &buf)
+        FfiConverterTypePluginBinding.write(value.binding, into: &buf)
+        FfiConverterBool.write(value.followFocus, into: &buf)
+        FfiConverterOptionInt32.write(value.boundConnection, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+        FfiConverterBool.write(value.foundInMumble, into: &buf)
+        FfiConverterOptionString.write(value.sha256, into: &buf)
+        FfiConverterBool.write(value.trusted, into: &buf)
+        FfiConverterBool.write(value.trustOutdated, into: &buf)
+        FfiConverterOptionString.write(value.signing, into: &buf)
+        FfiConverterOptionString.write(value.updateUrl, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginInfo_lift(_ buf: RustBuffer) throws -> PluginInfo {
+    return try FfiConverterTypePluginInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginInfo_lower(_ value: PluginInfo) -> RustBuffer {
+    return FfiConverterTypePluginInfo.lower(value)
 }
 
 
@@ -2630,6 +5195,63 @@ public func FfiConverterTypeServerPingInfo_lift(_ buf: RustBuffer) throws -> Ser
 #endif
 public func FfiConverterTypeServerPingInfo_lower(_ value: ServerPingInfo) -> RustBuffer {
     return FfiConverterTypeServerPingInfo.lower(value)
+}
+
+
+/**
+ * One stored `sui/1` tree of a plugin.
+ */
+public struct UiTree: Equatable, Hashable {
+    public var slot: String
+    public var json: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slot: String, json: String) {
+        self.slot = slot
+        self.json = json
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension UiTree: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUiTree: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UiTree {
+        return
+            try UiTree(
+                slot: FfiConverterString.read(from: &buf),
+                json: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UiTree, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slot, into: &buf)
+        FfiConverterString.write(value.json, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUiTree_lift(_ buf: RustBuffer) throws -> UiTree {
+    return try FfiConverterTypeUiTree.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUiTree_lower(_ value: UiTree) -> RustBuffer {
+    return FfiConverterTypeUiTree.lower(value)
 }
 
 
@@ -3239,6 +5861,322 @@ public func FfiConverterTypeMumbleError_lift(_ buf: RustBuffer) throws -> Mumble
 #endif
 public func FfiConverterTypeMumbleError_lower(_ value: MumbleError) -> RustBuffer {
     return FfiConverterTypeMumbleError.lower(value)
+}
+
+
+/**
+ * How a plugin talks to Swimble.
+ */
+
+public enum PluginApiKind: Equatable, Hashable {
+
+    /**
+     * Not loaded/probed yet.
+     */
+    case unknown
+    /**
+     * `getMumblePlugin` positional plugin.
+     */
+    case legacy
+    /**
+     * Mumble plugin API 1.0/1.2.
+     */
+    case modern
+    /**
+     * Modern plugin with the Swimble extension ABI.
+     */
+    case `extension`
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PluginApiKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePluginApiKind: FfiConverterRustBuffer {
+    typealias SwiftType = PluginApiKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PluginApiKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .unknown
+
+        case 2: return .legacy
+
+        case 3: return .modern
+
+        case 4: return .`extension`
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PluginApiKind, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case .unknown:
+            writeInt(&buf, Int32(1))
+
+
+        case .legacy:
+            writeInt(&buf, Int32(2))
+
+
+        case .modern:
+            writeInt(&buf, Int32(3))
+
+
+        case .`extension`:
+            writeInt(&buf, Int32(4))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginApiKind_lift(_ buf: RustBuffer) throws -> PluginApiKind {
+    return try FfiConverterTypePluginApiKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginApiKind_lower(_ value: PluginApiKind) -> RustBuffer {
+    return FfiConverterTypePluginApiKind.lower(value)
+}
+
+
+
+/**
+ * Multi-connection policy (plan §1.4).
+ */
+
+public enum PluginBinding: Equatable, Hashable {
+
+    case boundConnection
+    case allConnections
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PluginBinding: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePluginBinding: FfiConverterRustBuffer {
+    typealias SwiftType = PluginBinding
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PluginBinding {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .boundConnection
+
+        case 2: return .allConnections
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PluginBinding, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case .boundConnection:
+            writeInt(&buf, Int32(1))
+
+
+        case .allConnections:
+            writeInt(&buf, Int32(2))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginBinding_lift(_ buf: RustBuffer) throws -> PluginBinding {
+    return try FfiConverterTypePluginBinding.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginBinding_lower(_ value: PluginBinding) -> RustBuffer {
+    return FfiConverterTypePluginBinding.lower(value)
+}
+
+
+
+/**
+ * Errors returned to Swift.
+ */
+public
+enum PluginError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+
+
+    case NotFound(String
+    )
+    case InvalidArgument(String
+    )
+    case LoadFailed(String
+    )
+    case Denied(String
+    )
+    /**
+     * The library (sha256 attached) must be trusted first: show the trust
+     * dialog, then call `trust(key, sha256)` and retry.
+     */
+    case TrustRequired(String
+    )
+    case Io(String
+    )
+    case Unimplemented(String
+    )
+    case Internal(String
+    )
+
+
+
+
+
+
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+
+}
+
+#if compiler(>=6)
+extension PluginError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePluginError: FfiConverterRustBuffer {
+    typealias SwiftType = PluginError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PluginError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+
+
+
+        case 1: return .NotFound(
+            try FfiConverterString.read(from: &buf)
+            )
+        case 2: return .InvalidArgument(
+            try FfiConverterString.read(from: &buf)
+            )
+        case 3: return .LoadFailed(
+            try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .Denied(
+            try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .TrustRequired(
+            try FfiConverterString.read(from: &buf)
+            )
+        case 6: return .Io(
+            try FfiConverterString.read(from: &buf)
+            )
+        case 7: return .Unimplemented(
+            try FfiConverterString.read(from: &buf)
+            )
+        case 8: return .Internal(
+            try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PluginError, into buf: inout [UInt8]) {
+        switch value {
+
+
+
+
+
+        case let .NotFound(v1):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(v1, into: &buf)
+
+
+        case let .InvalidArgument(v1):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(v1, into: &buf)
+
+
+        case let .LoadFailed(v1):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(v1, into: &buf)
+
+
+        case let .Denied(v1):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(v1, into: &buf)
+
+
+        case let .TrustRequired(v1):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(v1, into: &buf)
+
+
+        case let .Io(v1):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(v1, into: &buf)
+
+
+        case let .Unimplemented(v1):
+            writeInt(&buf, Int32(7))
+            FfiConverterString.write(v1, into: &buf)
+
+
+        case let .Internal(v1):
+            writeInt(&buf, Int32(8))
+            FfiConverterString.write(v1, into: &buf)
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginError_lift(_ buf: RustBuffer) throws -> PluginError {
+    return try FfiConverterTypePluginError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginError_lower(_ value: PluginError) -> RustBuffer {
+    return FfiConverterTypePluginError.lower(value)
 }
 
 
@@ -3863,6 +6801,30 @@ fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionInt32: FfiConverterRustBuffer {
+    typealias SwiftType = Int32?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt32.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt32.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -4086,6 +7048,56 @@ fileprivate struct FfiConverterSequenceTypeChannelInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeChatCommand: FfiConverterRustBuffer {
+    typealias SwiftType = [ChatCommand]
+
+    public static func write(_ value: [ChatCommand], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeChatCommand.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ChatCommand] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ChatCommand]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeChatCommand.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypePluginInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [PluginInfo]
+
+    public static func write(_ value: [PluginInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePluginInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PluginInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PluginInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePluginInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeRegisteredUser: FfiConverterRustBuffer {
     typealias SwiftType = [RegisteredUser]
 
@@ -4103,6 +7115,31 @@ fileprivate struct FfiConverterSequenceTypeRegisteredUser: FfiConverterRustBuffe
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeRegisteredUser.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeUiTree: FfiConverterRustBuffer {
+    typealias SwiftType = [UiTree]
+
+    public static func write(_ value: [UiTree], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeUiTree.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UiTree] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UiTree]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeUiTree.read(from: &buf))
         }
         return seq
     }
@@ -4393,6 +7430,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mumble_core_checksum_method_mumbleclient_move_user() != 18408) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mumble_core_checksum_method_mumbleclient_plugin_connection_id() != 39863) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mumble_core_checksum_method_mumbleclient_positioning_diagnostics() != 40215) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4480,6 +7520,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mumble_core_checksum_method_mumbleclient_set_loopback_mode() != 62716) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mumble_core_checksum_method_mumbleclient_set_plugin_connection_title() != 9019) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mumble_core_checksum_method_mumbleclient_set_recording_state() != 10487) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4513,7 +7556,208 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mumble_core_checksum_method_mumbleclient_unload_positional_plugin() != 1374) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_bind_to_connection() != 39726) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_bootstrap() != 56990) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_capture_ended() != 32138) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_capture_started() != 2648) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_chat_commands() != 56656) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_disable() != 35582) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_dropped_event_count() != 2246) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_enable() != 3434) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_install() != 35066) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_list_plugins() != 52293) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_mic_activation_override() != 42168) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_permission_result() != 65249) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_prompt_result() != 29615) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_remove() != 56934) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_replace_local_mutes() != 16757) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_report_key_event() != 11945) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_run_chat_command() != 48142) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_app_foreground() != 3627) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_binding() != 34086) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_capture_devices() != 5199) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_delegate() != 38056) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_focused_connection() != 34354) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_grants() != 60134) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_local_mute() != 38035) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_positional_settings() != 63907) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_safe_mode() != 18858) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_self_mute_deaf() != 42059) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_shortcut_bindings() != 34809) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_switches() != 26514) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_transmission_mode() != 8034) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_vad_thresholds() != 7522) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_set_voice_hold() != 5950) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_settings_changed() != 49038) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_settings_user_set() != 13596) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_settings_values() != 20278) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_shortcut_pressed() != 59380) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_surface_visibility() != 58847) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_trust() != 32373) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_ui_event() != 22921) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_ui_snapshot() != 4538) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_plugins_changed() != 38242) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_ui_tree_changed() != 20777) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_open_window() != 16203) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_close_window() != 42288) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_show_prompt() != 60661) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_cancel_prompt() != 5604) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_post_notification() != 9618) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_post_chat_line() != 31787) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_post_chat_card() != 21407) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_play_sample() != 7777) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_keychain_get() != 35347) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_keychain_set() != 60357) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_verify_code_signature() != 31013) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_apply_setting() != 28554) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_settings_schema_changed() != 33434) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_shortcuts_changed() != 22420) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_capture_request() != 12314) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_capture_stop() != 45565) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_set_capture_chip() != 15489) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_surface_created() != 23199) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_surface_ended() != 47157) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_plugin_action_attributed() != 29809) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_open_url() != 22367) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_chat_commands_changed() != 64854) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_request_bind() != 40395) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginuidelegate_request_permissions() != 19309) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mumble_core_checksum_constructor_mumbleclient_new() != 6654) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_constructor_pluginmanagerffi_new() != 1453) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mumble_core_checksum_method_mumbleeventhandler_on_server_identity_challenge() != 19573) {
@@ -4559,6 +7803,7 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitPluginUiDelegate()
     uniffiCallbackInitMumbleEventHandler()
     return InitializationResult.ok
 }()

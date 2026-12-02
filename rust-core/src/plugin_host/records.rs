@@ -72,6 +72,9 @@ pub struct PluginRecord {
     /// what `swimble.core` reports as `bundle_dir`. `None` for libraries that
     /// were not installed from a bundle (then the library's directory is used).
     pub install_dir: Option<PathBuf>,
+    /// Mumble feature names ("positional", "audio") seen at the last load,
+    /// so the UI can still list an unloaded plugin where it belongs.
+    pub features: Vec<String>,
 }
 
 impl Default for PluginRecord {
@@ -100,6 +103,7 @@ impl Default for PluginRecord {
             services: Vec::new(),
             update_url: None,
             install_dir: None,
+            features: Vec::new(),
         }
     }
 }
@@ -120,6 +124,11 @@ impl PluginRecord {
         self.install_dir
             .clone()
             .or_else(|| self.path.parent().map(Path::to_path_buf))
+    }
+
+    /// Trusted before for another hash: the library changed since.
+    pub fn trust_outdated(&self) -> bool {
+        self.trusted_sha256.is_some() && !self.is_trusted()
     }
 
     /// Trusted for its current hash.

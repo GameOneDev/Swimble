@@ -181,6 +181,8 @@ pub struct PluginInfo {
     pub found_in_mumble: bool,
     pub sha256: Option<String>,
     pub trusted: bool,
+    /// Trusted before for a different SHA-256: the library changed since.
+    pub trust_outdated: bool,
     /// Code-signing identity as reported by `verify_code_signature`.
     pub signing: Option<String>,
     /// `<update url>` from the bundle manifest.
@@ -350,17 +352,14 @@ fn record_to_info_with(
     loaded: Option<&Arc<LoadedPlugin>>,
     legacy: Option<&LegacyEntry>,
 ) -> PluginInfo {
-    let features = loaded.map(|p| p.symbols.features()).unwrap_or(0);
-    let mut feature_names = Vec::new();
-    if features & crate::plugin_host::mumble_ffi::Feature::POSITIONAL != 0 {
-        feature_names.push("positional".to_string());
-    }
-    if features & crate::plugin_host::mumble_ffi::Feature::AUDIO != 0 {
-        feature_names.push("audio".to_string());
-    }
-    if legacy.is_some() {
-        feature_names.push("positional".to_string());
-    }
+    // Live from the instance; the last-seen features for an unloaded plugin.
+    let feature_names = if let Some(p) = loaded {
+        crate::plugin_host::mumble_feature_names(p.symbols.features())
+    } else if legacy.is_some() {
+        vec!["positional".to_string()]
+    } else {
+        rec.features.clone()
+    };
     PluginInfo {
         key: rec.key.clone(),
         name: loaded
@@ -400,6 +399,7 @@ fn record_to_info_with(
         found_in_mumble: rec.found_in_mumble,
         sha256: rec.lib_sha256.clone(),
         trusted: rec.is_trusted(),
+        trust_outdated: rec.trust_outdated(),
         signing: None,
         update_url: rec.update_url.clone(),
     }

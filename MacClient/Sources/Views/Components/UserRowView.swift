@@ -241,6 +241,9 @@ public struct UserRowView: View {
                 commentButtonView(comment: comment)
             }
 
+            // Plugin badges/icons for this user (`user_decoration` slot).
+            PluginDecorationsView(slot: "user_decoration", store: store, target: user.sessionId)
+
             statusBadgesView
         }
         .padding(.vertical, 3)
@@ -425,6 +428,11 @@ public struct UserRowView: View {
                 Button(store.isMyPrioritySpeaker ? "Disable Priority Speaker" : "Enable Priority Speaker") {
                     store.toggleSelfPrioritySpeaker()
                 }
+            }
+
+            // Plugin items (`user_menu` slot), shared with the AppKit menu in UserContextMenuView.
+            if let context = PluginMenuProvider.userContext(store: store, session: user.sessionId) {
+                PluginMenuSlotView(slot: "user_menu", context: context)
             }
         }
         .alert("Send Private Message to \(user.name)", isPresented: $showingPrivateMessageAlert) {

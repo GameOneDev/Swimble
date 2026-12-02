@@ -141,6 +141,9 @@ public struct ChannelRowView: View {
                 .help(containsImages(channel.description) ? "Channel Description (Contains Images)" : "Channel Description")
             }
 
+            // Plugin badges/icons for this channel (`channel_decoration` slot).
+            PluginDecorationsView(slot: "channel_decoration", store: store, target: channel.id)
+
             Spacer()
 
             if userCount > 0 && SettingsState.shared.alwaysShowChannelUserCount {
@@ -264,6 +267,11 @@ public struct ChannelRowView: View {
                 Button("Remove Channel", role: .destructive) {
                     showingRemoveAlert = true
                 }.disabled(!store.hasPermission(1, in: channel.id))
+            }
+
+            // Plugin items (`channel_menu` slot).
+            if let context = PluginMenuProvider.channelContext(store: store, channel: channel.id) {
+                PluginMenuSlotView(slot: "channel_menu", context: context)
             }
         }
         .sheet(isPresented: $showingEditChannel) { EditChannelModal(store: store, channel: channel) }

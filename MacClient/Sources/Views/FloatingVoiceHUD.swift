@@ -227,6 +227,23 @@ public struct FloatingVoiceHUD: View {
                 .glassEffectID("deafenButton", in: glassNamespace)
                 .help(store.isSelfDeafened ? "Undeafen Audio (Cmd+Shift+D)" : "Deafen Audio (Cmd+Shift+D)")
 
+                // 3b. Plugin contributions: `hud:<conn>` trees (Liquid Glass
+                // controls inside this container), capture chips and the
+                // indicator for plugins bound to this window.
+                let pluginConn = store.pluginConnection
+                if let pluginConn {
+                    PluginSlotStack(slot: PluginSlotKey.connectionSlot("hud", conn: pluginConn), axis: .horizontal, spacing: 8)
+                }
+                ForEach(PluginCenter.shared.captureChips) { chip in
+                    PluginCaptureChipView(chip: chip)
+                        .glassEffectID("pluginChip:\(chip.id)", in: glassNamespace)
+                }
+                let boundPlugins = PluginBoundIndicator.names(conn: pluginConn)
+                if !boundPlugins.isEmpty {
+                    PluginBoundIndicator(names: boundPlugins)
+                        .glassEffectID("pluginBound", in: glassNamespace)
+                }
+
                 // 4. Audio Settings Gear Button
                 Button(action: {
                     store.selectedSettingsTab = .general
@@ -272,5 +289,6 @@ public struct FloatingVoiceHUD: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.75), value: store.isWhispering)
         .animation(.spring(response: 0.28, dampingFraction: 0.75), value: audioEngine.isPushToTalk)
         .animation(.spring(response: 0.28, dampingFraction: 0.75), value: store.connectionStatus)
+        .animation(.spring(response: 0.28, dampingFraction: 0.75), value: PluginCenter.shared.captureChips)
     }
 }

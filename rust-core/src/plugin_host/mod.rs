@@ -630,6 +630,18 @@ impl Default for PluginManager {
 
 /// The process-wide plugin manager. Its event sink drains on
 /// `swimble-plugin-main`.
+/// Names of the Mumble feature bits the UI cares about.
+pub(crate) fn mumble_feature_names(features: u32) -> Vec<String> {
+    let mut names = Vec::new();
+    if features & mumble_ffi::Feature::POSITIONAL != 0 {
+        names.push("positional".to_string());
+    }
+    if features & mumble_ffi::Feature::AUDIO != 0 {
+        names.push("audio".to_string());
+    }
+    names
+}
+
 pub fn manager() -> &'static PluginManager {
     static MANAGER: OnceLock<PluginManager> = OnceLock::new();
     MANAGER.get_or_init(|| {
@@ -822,9 +834,11 @@ impl PluginManager {
         let requested = plugin
             .attachment()
             .map(|a| ext::abi::caps_to_names(a.requested_caps()));
+        let features = mumble_feature_names(plugin.symbols.features());
         self.with_records(|s| {
             if let Some(r) = s.get_mut(key) {
                 r.enabled = true;
+                r.features = features;
                 if !plugin.name.is_empty() {
                     r.name = Some(plugin.name.clone());
                 }
@@ -870,6 +884,7 @@ impl PluginManager {
         self.with_records(|s| {
             if let Some(r) = s.get_mut(&rec.key) {
                 r.enabled = true;
+                r.features = vec!["positional".to_string()];
                 if !name.is_empty() {
                     r.name = Some(name);
                 }

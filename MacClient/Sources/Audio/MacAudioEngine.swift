@@ -69,6 +69,14 @@ public final class MacAudioEngine: @unchecked Sendable {
             transmitState.setPushToTalkActive(isPushToTalkActive)
         }
     }
+    /// Mumble plugin API `requestMicrophoneActivationOverwrite`: while set,
+    /// the microphone transmits as in continuous mode (mutes still apply).
+    /// One global flag owned by the plugin host mirror.
+    public var pluginMicActivationOverride: Bool = false {
+        didSet {
+            transmitState.setActivationOverride(pluginMicActivationOverride)
+        }
+    }
     public var activeVoiceTargetId: UInt8? = nil {
         didSet {
             transmitState.setActiveVoiceTargetId(activeVoiceTargetId)
@@ -164,6 +172,9 @@ public final class MacAudioEngine: @unchecked Sendable {
         }
 
         configureFromSettings(state: SettingsState.shared)
+        let micOverride = PluginCenter.shared.micActivationOverride
+        self.pluginMicActivationOverride = micOverride
+        transmitState.setActivationOverride(micOverride)
         observeLifecycle(.AVAudioEngineConfigurationChange, center: .default, object: engine) { [weak self] in
             guard let self, self.isRunning, !self.engine.isRunning else { return }
             self.restartForHardwareChange()
@@ -442,6 +453,7 @@ final class AudioTransmitState: @unchecked Sendable {
     private let temporaryMute = Atomic<Bool>(false)
     private let mode = Atomic<Int>(0)
     private let ptt = Atomic<Bool>(false)
+    private let activationOverride = Atomic<Bool>(false)
     private let silence = Atomic<UInt32>(Float(-50).bitPattern)
     private let speech = Atomic<UInt32>(Float(-35).bitPattern)
     private let voiceHold = Atomic<UInt64>(Double(0.2).bitPattern)
@@ -454,6 +466,7 @@ final class AudioTransmitState: @unchecked Sendable {
     var isPushToTalkMode: Bool { mode.load(ordering: .relaxed) == 1 }
     func setMuted(_ value: Bool) { muted.store(value, ordering: .relaxed) }
     func setTemporaryMute(_ value: Bool) { temporaryMute.store(value, ordering: .relaxed) }
+    func setActivationOverride(_ value: Bool) { activationOverride.store(value, ordering: .relaxed) }
     func setPushToTalk(_ enabled: Bool) { mode.store(enabled ? 1 : 0, ordering: .relaxed) }
     func configureTransmission(mode: TransmitMode, silenceDb: Float, speechDb: Float, voiceHold: Double, pttHold: Double) {
         self.mode.store(mode == .pushToTalk ? 1 : mode == .continuous ? 2 : 0, ordering: .relaxed)
@@ -468,7 +481,7 @@ final class AudioTransmitState: @unchecked Sendable {
     func processAudio(db: Float, now: Double) -> (shouldTransmit: Bool, wasTransmitting: Bool, target: UInt8?, needsUiUpdate: Bool) {
         let before = transmitting
         if muted.load(ordering: .relaxed) || temporaryMute.load(ordering: .relaxed) { transmitting = false }
-        else if ptt.load(ordering: .relaxed) { transmitting = true }
+        else if ptt.load(ordering: .relaxed) || activationOverride.load(ordering: .relaxed) { transmitting = true }
         else {
             switch mode.load(ordering: .relaxed) {
             case 1: transmitting = ptt.load(ordering: .relaxed) || now - Double(bitPattern: releaseTime.load(ordering: .relaxed)) < Double(bitPattern: pttHold.load(ordering: .relaxed))

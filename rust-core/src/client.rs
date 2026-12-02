@@ -349,11 +349,15 @@ impl MumbleClient {
                 loop {
                     tokio::select! {
                         msg = chat_rx.recv() => match msg {
-                            Some(msg) => {
-                                if let Err(reason) = hc_chat.send_user_text(msg).await {
+                            Some(msg) => match hc_chat.send_user_text(msg).await {
+                                // Echo what was actually sent (after the filters) so the
+                                // UI shows the filtered text; nothing when a filter dropped it.
+                                Ok(Some(sent)) => handler_chat.on_chat_message(hc_chat.sent_chat_message(&sent)),
+                                Ok(None) => {}
+                                Err(reason) => {
                                     handler_chat.on_command_failed(command_name(TYPE_TEXT_MESSAGE), reason);
                                 }
-                            }
+                            },
                             None => break,
                         },
                         _ = chat_shutdown.changed() => break,
@@ -3632,14 +3636,18 @@ impl ClientHostConn {
     }
 
     /// Run a user-composed message through the outgoing chat filters and
-    /// send it. Returns the reason on failure.
-    pub(crate) async fn send_user_text(&self, mut msg: proto::TextMessage) -> Result<(), String> {
+    /// send it. Returns the message as sent (`None` when a filter dropped
+    /// it), or the reason on failure.
+    pub(crate) async fn send_user_text(
+        &self,
+        mut msg: proto::TextMessage,
+    ) -> Result<Option<proto::TextMessage>, String> {
         if let Some(conn) = self.id() {
             let rx = crate::plugin_host::ext::services::chat::filter_outgoing(conn, &msg.message);
             match await_filter(rx, CHAT_FILTER_TIMEOUT).await {
                 FilterOutcome::Pass => {}
                 FilterOutcome::Replace(html) => msg.message = html,
-                FilterOutcome::Drop => return Ok(()),
+                FilterOutcome::Drop => return Ok(None),
             }
         }
         let event = self.id().map(|conn| HostEvent::TextMessage {
@@ -3662,7 +3670,29 @@ impl ClientHostConn {
             }
         }
         self.post_all(event.into_iter().collect());
-        Ok(())
+        Ok(Some(msg))
+    }
+
+    /// The local echo of a message this client sent, as the UI receives
+    /// chat (sender = our own session).
+    pub(crate) fn sent_chat_message(&self, msg: &proto::TextMessage) -> ChatMessage {
+        let (sender_session, sender_name) = {
+            let state = read_lock(&self.state);
+            let me = state.my_session.unwrap_or(0);
+            let name = state.users.get(&me).map(|u| u.name.clone()).unwrap_or_else(|| "Me".to_string());
+            (me, name)
+        };
+        ChatMessage {
+            sender_session,
+            sender_name,
+            channel_id: msg.channel_id.first().copied(),
+            recipient_session: msg.session.first().copied(),
+            html_body: msg.message.clone(),
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        }
     }
 }
 
@@ -4629,7 +4659,9 @@ mod plugin_host_tests {
             message: "hello".into(),
             ..Default::default()
         };
-        r.hc.send_user_text(msg).await.unwrap();
+        let sent = r.hc.send_user_text(msg).await.unwrap().expect("not dropped");
+        assert_eq!(sent.message, "hello");
+        assert_eq!(r.hc.sent_chat_message(&sent).channel_id, Some(0));
         let (t, p) = next(&mut r);
         assert_eq!(t, TYPE_TEXT_MESSAGE);
         assert_eq!(proto::TextMessage::decode(&p[..]).unwrap().message, "hello");

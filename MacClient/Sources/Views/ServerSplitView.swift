@@ -6,10 +6,24 @@ public struct ServerSplitView: View {
     @Bindable public var store: MumbleStore
     @State private var showConnectSheet: Bool = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    /// The user's choice for the plugin inspector (shown only when a plugin fills it).
+    @State private var showPluginInspector = true
     @Environment(\.openSettings) private var openSettings
 
     public init(store: MumbleStore) {
         self.store = store
+    }
+
+    /// This window's host connection id, nil while disconnected.
+    private var pluginConn: Int32? { store.pluginConnection }
+
+    private func pluginSlot(_ kind: String) -> String? {
+        pluginConn.map { PluginSlotKey.connectionSlot(kind, conn: $0) }
+    }
+
+    private func hasPluginContent(_ kind: String) -> Bool {
+        guard let slot = pluginSlot(kind) else { return false }
+        return !PluginCenter.shared.trees(forSlot: slot).isEmpty
     }
 
     private func formatDuration(_ duration: TimeInterval) -> String {
@@ -23,8 +37,35 @@ public struct ServerSplitView: View {
             ChannelTreeSidebar(store: store, showConnectSheet: $showConnectSheet)
                 .frame(minWidth: 220, idealWidth: 260)
         } detail: {
-            ChatAndActivityView(store: store, showConnectSheet: $showConnectSheet)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                // Plugin stage (`stage:<conn>`): e.g. video tiles above the chat.
+                if let slot = pluginSlot("stage"), hasPluginContent("stage") {
+                    ScrollView(.vertical) {
+                        PluginSlotStack(slot: slot, spacing: 10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .frame(maxHeight: 360)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Divider()
+                }
+                ChatAndActivityView(store: store, showConnectSheet: $showConnectSheet)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        // Plugin side panel (`inspector:<conn>`).
+        .inspector(isPresented: Binding(
+            get: { showPluginInspector && hasPluginContent("inspector") },
+            set: { showPluginInspector = $0 }
+        )) {
+            ScrollView {
+                if let slot = pluginSlot("inspector") {
+                    PluginSlotStack(slot: slot, spacing: 16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+            }
+            .inspectorColumnWidth(min: 200, ideal: 260, max: 420)
         }
         .sheet(isPresented: $showConnectSheet) {
             ServerConnectSheet(store: store)
@@ -65,6 +106,29 @@ public struct ServerSplitView: View {
             ServerIdentityReview(store: store, challenge: challenge)
         }
         .toolbar {
+            // Plugin status chips (`status` slot).
+            if !PluginCenter.shared.trees(forSlot: "status").isEmpty {
+                ToolbarItem(placement: .status) {
+                    PluginSlotStack(slot: "status", axis: .horizontal, spacing: 6)
+                }
+            }
+
+            // Plugin toolbar items (`toolbar:<conn>`).
+            if let slot = pluginSlot("toolbar"), hasPluginContent("toolbar") {
+                ToolbarItem(placement: .automatic) {
+                    PluginSlotStack(slot: slot, axis: .horizontal, spacing: 6)
+                }
+            }
+
+            if hasPluginContent("inspector") {
+                ToolbarItem(placement: .automatic) {
+                    Button(action: { showPluginInspector.toggle() }) {
+                        Image(systemName: "sidebar.trailing")
+                    }
+                    .help(showPluginInspector ? "Hide Plugin Panel" : "Show Plugin Panel")
+                }
+            }
+
             if store.isRecordingAudio {
                 ToolbarItem(placement: .status) {
                     Button(action: {

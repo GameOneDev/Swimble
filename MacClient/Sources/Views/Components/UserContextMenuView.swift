@@ -228,6 +228,11 @@ final class UserContextMenuNSView: NSView {
             }
         }
 
+        // Plugin items (`user_menu` slot), shared with UserRowView's SwiftUI menu.
+        if let context = PluginMenuProvider.userContext(store: store, session: user.sessionId) {
+            PluginNSMenuBuilder.append(to: menu, slot: "user_menu", context: context)
+        }
+
         return menu
     }
 
