@@ -254,6 +254,8 @@ mod tests {
 
     #[test]
     fn install_copies_and_truncates_by_struct_size() {
+        // The bridge is global; video service tests install their own.
+        let _g = crate::plugin_host::testing::fake_lock();
         let full = SwimbleVideoBridgeV1 {
             struct_size: struct_size_of::<SwimbleVideoBridgeV1>(),
             ctx: std::ptr::null_mut(),

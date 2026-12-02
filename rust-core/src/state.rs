@@ -1,9 +1,67 @@
+use crate::plugin_host::connections::{BlobState, ConnSnapshot, SnapChannel, SnapUser};
 use crate::proto;
 use crate::{
     BanEntryInfo, ChannelInfo, ConnectionStatus, RegisteredUser, ServerConnectionInfo,
     TalkingState, UserInfo, UserStatsInfo,
 };
 use std::collections::HashMap;
+
+/// Blob bookkeeping for one user: Murmur sends long comments and avatars only
+/// as a SHA-1 hash until the client requests them (`RequestBlob`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserBlobs {
+    /// Announced comment hash (lower-case hex), if any.
+    pub comment_hash: Option<String>,
+    /// The comment content matching the current state is known.
+    pub comment_fetched: bool,
+    /// Announced avatar hash (lower-case hex), if any.
+    pub texture_hash: Option<String>,
+    /// The avatar content matching the current state is known.
+    pub texture_fetched: bool,
+}
+
+/// Blob bookkeeping for one channel description.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelBlobs {
+    /// Announced description hash (lower-case hex), if any.
+    pub description_hash: Option<String>,
+    /// The description matching the current state is known.
+    pub description_fetched: bool,
+}
+
+/// Lower-case hex of `bytes`.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// `(major, minor, patch)` from a Mumble `Version` message: `version_v2`
+/// (16 bits each, 1.5+) wins over `version_v1` (8 bits each).
+pub fn version_triple(v1: Option<u32>, v2: Option<u64>) -> Option<(u32, u32, u32)> {
+    if let Some(v2) = v2.filter(|v| *v != 0) {
+        return Some((
+            ((v2 >> 48) & 0xFFFF) as u32,
+            ((v2 >> 32) & 0xFFFF) as u32,
+            ((v2 >> 16) & 0xFFFF) as u32,
+        ));
+    }
+    v1.filter(|v| *v != 0)
+        .map(|v| ((v >> 16) & 0xFFFF, (v >> 8) & 0xFF, v & 0xFF))
+}
+
+/// `MUMBLE_TS_*` value of a talking state.
+pub fn talking_to_mumble(state: TalkingState) -> i32 {
+    match state {
+        TalkingState::Passive => 0,
+        TalkingState::Talking => 1,
+        TalkingState::Whisper => 2,
+        TalkingState::Shout => 3,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ClientState {
@@ -19,6 +77,22 @@ pub struct ClientState {
     pub is_synced: bool,
     pub disconnect_reason: String,
     pub reconnect_allowed: bool,
+    /// SHA-1 of the server's leaf certificate, lower-case hex (`getServerHash`).
+    pub server_cert_sha1_hex: Option<String>,
+    /// Numeric server version once the server's `Version` arrived.
+    pub server_version_num: Option<(u32, u32, u32)>,
+    /// `ServerConfig.message_length` (0 = unknown).
+    pub max_message_length: u32,
+    /// `ServerConfig.image_message_length` (0 = unknown).
+    pub max_image_length: u32,
+    /// `ServerConfig.allow_html` (`None` until received).
+    pub allow_html: Option<bool>,
+    /// Maximum voice bandwidth in bit/s (0 = unknown).
+    pub max_bandwidth_bps: u32,
+    /// Comment/avatar blob flags per session.
+    pub user_blobs: HashMap<u32, UserBlobs>,
+    /// Description blob flags per channel.
+    pub channel_blobs: HashMap<u32, ChannelBlobs>,
 }
 
 impl Default for ClientState {
@@ -64,6 +138,14 @@ impl ClientState {
             is_synced: false,
             disconnect_reason: String::new(),
             reconnect_allowed: true,
+            server_cert_sha1_hex: None,
+            server_version_num: None,
+            max_message_length: 0,
+            max_image_length: 0,
+            allow_html: None,
+            max_bandwidth_bps: 0,
+            user_blobs: HashMap::new(),
+            channel_blobs: HashMap::new(),
         }
     }
 
@@ -81,6 +163,14 @@ impl ClientState {
         self.is_synced = false;
         self.disconnect_reason.clear();
         self.reconnect_allowed = true;
+        self.server_cert_sha1_hex = None;
+        self.server_version_num = None;
+        self.max_message_length = 0;
+        self.max_image_length = 0;
+        self.allow_html = None;
+        self.max_bandwidth_bps = 0;
+        self.user_blobs.clear();
+        self.channel_blobs.clear();
     }
 
     pub fn update_channel(&mut self, state: proto::ChannelState) -> Option<ChannelInfo> {
@@ -117,7 +207,23 @@ impl ClientState {
         if let Some(name) = state.name {
             entry.name = name;
         }
+        let blobs = self.channel_blobs.entry(id).or_default();
+        if let Some(hash) = state.description_hash.as_deref() {
+            if hash.is_empty() {
+                blobs.description_hash = None;
+            } else {
+                let hex = hex_lower(hash);
+                if blobs.description_hash.as_deref() != Some(hex.as_str()) {
+                    blobs.description_fetched = false;
+                }
+                blobs.description_hash = Some(hex);
+            }
+        }
         if let Some(desc) = state.description {
+            blobs.description_fetched = true;
+            if desc.is_empty() {
+                blobs.description_hash = None;
+            }
             entry.description = desc;
         }
         if let Some(pos) = state.position {
@@ -156,6 +262,7 @@ impl ClientState {
         for channel in self.channels.values_mut() {
             channel.links.retain(|&id| id != channel_id);
         }
+        self.channel_blobs.remove(&channel_id);
         self.channels.remove(&channel_id)
     }
 
@@ -208,6 +315,41 @@ impl ClientState {
         if let Some(rec) = state.recording {
             entry.is_recording = rec;
         }
+        let blobs = self.user_blobs.entry(session).or_default();
+        if let Some(hash) = state.comment_hash.as_deref() {
+            if hash.is_empty() {
+                blobs.comment_hash = None;
+            } else {
+                let hex = hex_lower(hash);
+                if blobs.comment_hash.as_deref() != Some(hex.as_str()) {
+                    blobs.comment_fetched = false;
+                }
+                blobs.comment_hash = Some(hex);
+            }
+        }
+        if let Some(comment) = state.comment.as_deref() {
+            blobs.comment_fetched = true;
+            if comment.is_empty() {
+                blobs.comment_hash = None;
+            }
+        }
+        if let Some(hash) = state.texture_hash.as_deref() {
+            if hash.is_empty() {
+                blobs.texture_hash = None;
+            } else {
+                let hex = hex_lower(hash);
+                if blobs.texture_hash.as_deref() != Some(hex.as_str()) {
+                    blobs.texture_fetched = false;
+                }
+                blobs.texture_hash = Some(hex);
+            }
+        }
+        if let Some(texture) = state.texture.as_deref() {
+            blobs.texture_fetched = true;
+            if texture.is_empty() {
+                blobs.texture_hash = None;
+            }
+        }
         if let Some(comment) = state.comment {
             if comment.is_empty() {
                 entry.comment = None;
@@ -241,7 +383,109 @@ impl ClientState {
     }
 
     pub fn remove_user(&mut self, session: u32) -> Option<UserInfo> {
+        self.user_blobs.remove(&session);
         self.users.remove(&session)
+    }
+
+    /// Comment state for the plugin API: announced-but-unfetched hashes are
+    /// [`BlobState::Unsynchronized`] (`MUMBLE_EC_UNSYNCHRONIZED_BLOB`).
+    pub fn user_comment_state(&self, session: u32) -> BlobState<String> {
+        let blobs = self.user_blobs.get(&session);
+        if blobs.is_some_and(|b| b.comment_hash.is_some() && !b.comment_fetched) {
+            return BlobState::Unsynchronized;
+        }
+        match self.users.get(&session).and_then(|u| u.comment.clone()) {
+            Some(c) if !c.is_empty() => BlobState::Known(c),
+            _ => BlobState::Absent,
+        }
+    }
+
+    /// Description state for the plugin API (see [`Self::user_comment_state`]).
+    pub fn channel_description_state(&self, channel: u32) -> BlobState<String> {
+        let blobs = self.channel_blobs.get(&channel);
+        if blobs.is_some_and(|b| b.description_hash.is_some() && !b.description_fetched) {
+            return BlobState::Unsynchronized;
+        }
+        match self.channels.get(&channel) {
+            Some(c) if !c.description.is_empty() => BlobState::Known(c.description.clone()),
+            _ => BlobState::Absent,
+        }
+    }
+
+    /// Plugin-host view of this connection. `title`, `host` and `port` are
+    /// left at their defaults for the caller to fill in.
+    pub fn to_conn_snapshot(&self) -> ConnSnapshot {
+        let mut users: Vec<SnapUser> = self
+            .users
+            .values()
+            .map(|u| {
+                let blobs = self.user_blobs.get(&u.session_id);
+                SnapUser {
+                    session: u.session_id,
+                    name: u.name.clone(),
+                    channel_id: u.channel_id as i32,
+                    cert_hash: u.cert_hash.clone().unwrap_or_default(),
+                    user_id: u.user_id,
+                    comment: self.user_comment_state(u.session_id),
+                    is_muted: u.is_muted,
+                    is_deafened: u.is_deafened,
+                    self_mute: u.is_self_muted,
+                    self_deaf: u.is_self_deafened,
+                    suppressed: u.is_suppressed,
+                    priority: u.is_priority_speaker,
+                    recording: u.is_recording,
+                    talking: talking_to_mumble(u.talking_state),
+                    texture_known: u.texture.is_some()
+                        || blobs.is_some_and(|b| b.texture_hash.is_some()),
+                    texture_hash: blobs.and_then(|b| b.texture_hash.clone()),
+                    comment_hash: blobs.and_then(|b| b.comment_hash.clone()),
+                    listening: u.listening_channels.iter().map(|c| *c as i32).collect(),
+                }
+            })
+            .collect();
+        users.sort_by_key(|u| u.session);
+        let mut channels: Vec<SnapChannel> = self
+            .channels
+            .values()
+            .map(|c| SnapChannel {
+                id: c.id as i32,
+                parent: if c.id == 0 {
+                    None
+                } else {
+                    c.parent_id.map(|p| p as i32)
+                },
+                name: c.name.clone(),
+                description: self.channel_description_state(c.id),
+                position: c.position,
+                temporary: c.is_temporary,
+                links: c.links.iter().map(|l| *l as i32).collect(),
+                max_users: c.max_users,
+                permissions: c.permissions,
+                enter_restricted: c.is_enter_restricted,
+                can_enter: c.can_enter,
+                description_hash: self
+                    .channel_blobs
+                    .get(&c.id)
+                    .and_then(|b| b.description_hash.clone()),
+            })
+            .collect();
+        channels.sort_by_key(|c| c.id);
+        ConnSnapshot {
+            synchronized: self.is_synced,
+            local_session: self.my_session,
+            users,
+            channels,
+            server_cert_sha1_hex: self.server_cert_sha1_hex.clone(),
+            server_version: self.server_version_num,
+            title: String::new(),
+            host: String::new(),
+            port: 0,
+            max_message_length: self.max_message_length,
+            max_image_length: self.max_image_length,
+            allow_html: self.allow_html,
+            welcome_text: self.server_info.welcome_text.clone(),
+            max_bandwidth: self.max_bandwidth_bps,
+        }
     }
 
     pub fn set_user_talking(
@@ -316,6 +560,251 @@ mod reset_tests {
         st.reset();
         assert!(st.user_volumes.is_empty());
         assert_eq!(st.my_session, None);
-        assert!(st.server_info.recording_allowed, "policy defaults to allowed until the server says otherwise");
+        assert!(
+            st.server_info.recording_allowed,
+            "policy defaults to allowed until the server says otherwise"
+        );
+    }
+}
+
+#[cfg(test)]
+mod plugin_host_state_tests {
+    use super::*;
+
+    #[test]
+    fn version_triple_prefers_v2() {
+        assert_eq!(version_triple(Some(0x010400), None), Some((1, 4, 0)));
+        assert_eq!(
+            version_triple(Some(0x010500), Some((1 << 48) | (5 << 32) | (735 << 16))),
+            Some((1, 5, 735))
+        );
+        assert_eq!(version_triple(Some(0x010203), Some(0)), Some((1, 2, 3)));
+        assert_eq!(version_triple(None, None), None);
+        assert_eq!(version_triple(Some(0), None), None);
+    }
+
+    #[test]
+    fn hex_and_talking_helpers() {
+        assert_eq!(hex_lower(&[0x00, 0xAB, 0x0f]), "00ab0f");
+        assert_eq!(hex_lower(&[]), "");
+        assert_eq!(talking_to_mumble(TalkingState::Passive), 0);
+        assert_eq!(talking_to_mumble(TalkingState::Talking), 1);
+        assert_eq!(talking_to_mumble(TalkingState::Whisper), 2);
+        assert_eq!(talking_to_mumble(TalkingState::Shout), 3);
+    }
+
+    fn user_state(session: u32) -> proto::UserState {
+        proto::UserState {
+            session: Some(session),
+            name: Some(format!("u{session}")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn comment_blob_flags() {
+        let mut st = ClientState::new();
+        st.update_user(user_state(1));
+        assert_eq!(st.user_comment_state(1), BlobState::Absent);
+        // Hash only: unsynchronized until fetched.
+        st.update_user(proto::UserState {
+            comment_hash: Some(vec![1, 2]),
+            ..user_state(1)
+        });
+        assert_eq!(st.user_comment_state(1), BlobState::Unsynchronized);
+        assert_eq!(st.user_blobs[&1].comment_hash.as_deref(), Some("0102"));
+        // Blob reply.
+        st.update_user(proto::UserState {
+            comment: Some("long comment".into()),
+            ..user_state(1)
+        });
+        assert_eq!(
+            st.user_comment_state(1),
+            BlobState::Known("long comment".into())
+        );
+        // Same hash again keeps it fetched; a new hash invalidates.
+        st.update_user(proto::UserState {
+            comment_hash: Some(vec![1, 2]),
+            ..user_state(1)
+        });
+        assert!(matches!(st.user_comment_state(1), BlobState::Known(_)));
+        st.update_user(proto::UserState {
+            comment_hash: Some(vec![3]),
+            ..user_state(1)
+        });
+        assert_eq!(st.user_comment_state(1), BlobState::Unsynchronized);
+        // Inline hash + comment together count as fetched.
+        st.update_user(proto::UserState {
+            comment_hash: Some(vec![4]),
+            comment: Some("x".into()),
+            ..user_state(1)
+        });
+        assert_eq!(st.user_comment_state(1), BlobState::Known("x".into()));
+        // Cleared comment clears the hash.
+        st.update_user(proto::UserState {
+            comment: Some(String::new()),
+            ..user_state(1)
+        });
+        assert_eq!(st.user_comment_state(1), BlobState::Absent);
+        assert_eq!(st.user_blobs[&1].comment_hash, None);
+        // Empty hash clears too.
+        st.update_user(proto::UserState {
+            comment_hash: Some(vec![9]),
+            ..user_state(1)
+        });
+        st.update_user(proto::UserState {
+            comment_hash: Some(vec![]),
+            ..user_state(1)
+        });
+        assert_eq!(st.user_comment_state(1), BlobState::Absent);
+        // Removal forgets the flags.
+        st.remove_user(1);
+        assert!(!st.user_blobs.contains_key(&1));
+    }
+
+    #[test]
+    fn texture_and_description_blob_flags() {
+        let mut st = ClientState::new();
+        st.update_user(proto::UserState {
+            texture_hash: Some(vec![0xff]),
+            ..user_state(2)
+        });
+        let snap = st.to_conn_snapshot();
+        let u = snap.user(2).unwrap();
+        assert!(u.texture_known);
+        assert_eq!(u.texture_hash.as_deref(), Some("ff"));
+        assert!(!st.user_blobs[&2].texture_fetched);
+        st.update_user(proto::UserState {
+            texture: Some(vec![1, 2, 3]),
+            ..user_state(2)
+        });
+        assert!(st.user_blobs[&2].texture_fetched);
+
+        st.update_channel(proto::ChannelState {
+            channel_id: Some(5),
+            parent: Some(0),
+            name: Some("c".into()),
+            description_hash: Some(vec![0xaa]),
+            ..Default::default()
+        });
+        assert_eq!(st.channel_description_state(5), BlobState::Unsynchronized);
+        st.update_channel(proto::ChannelState {
+            channel_id: Some(5),
+            description: Some("desc".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            st.channel_description_state(5),
+            BlobState::Known("desc".into())
+        );
+        let snap = st.to_conn_snapshot();
+        assert_eq!(
+            snap.channel(5).unwrap().description_hash.as_deref(),
+            Some("aa")
+        );
+        st.remove_channel(5);
+        assert!(!st.channel_blobs.contains_key(&5));
+        assert_eq!(st.channel_description_state(5), BlobState::Absent);
+    }
+
+    #[test]
+    fn conn_snapshot_maps_everything() {
+        let mut st = ClientState::new();
+        st.my_session = Some(1);
+        st.is_synced = true;
+        st.server_cert_sha1_hex = Some("abcd".into());
+        st.server_version_num = Some((1, 5, 0));
+        st.max_message_length = 5000;
+        st.max_image_length = 131072;
+        st.allow_html = Some(false);
+        st.max_bandwidth_bps = 72000;
+        st.server_info.welcome_text = "hi".into();
+        st.update_channel(proto::ChannelState {
+            channel_id: Some(0),
+            parent: Some(0),
+            name: Some("Root".into()),
+            ..Default::default()
+        });
+        st.update_channel(proto::ChannelState {
+            channel_id: Some(3),
+            parent: Some(0),
+            name: Some("Sub".into()),
+            links: vec![0],
+            max_users: Some(4),
+            temporary: Some(true),
+            ..Default::default()
+        });
+        st.update_user(proto::UserState {
+            channel_id: Some(3),
+            mute: Some(true),
+            self_deaf: Some(true),
+            user_id: Some(9),
+            hash: Some("certhash".into()),
+            listening_channel_add: vec![0],
+            ..user_state(2)
+        });
+        st.update_user(user_state(1));
+        st.set_user_talking(2, true, TalkingState::Shout);
+        let s = st.to_conn_snapshot();
+        assert!(s.synchronized);
+        assert_eq!(s.local_session, Some(1));
+        assert_eq!(
+            s.users.iter().map(|u| u.session).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            s.channels.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![0, 3]
+        );
+        assert_eq!(s.channel(0).unwrap().parent, None, "root has no parent");
+        let sub = s.channel(3).unwrap();
+        assert_eq!(
+            (sub.parent, sub.links.clone(), sub.max_users, sub.temporary),
+            (Some(0), vec![0], 4, true)
+        );
+        let u = s.user(2).unwrap();
+        assert_eq!(u.channel_id, 3);
+        assert!(u.is_muted && u.self_deaf && !u.is_deafened);
+        assert_eq!(u.user_id, Some(9));
+        assert_eq!(u.cert_hash, "certhash");
+        assert_eq!(u.listening, vec![0]);
+        assert_eq!(u.talking, 3);
+        assert_eq!(s.user(1).unwrap().cert_hash, "");
+        assert_eq!(s.server_cert_sha1_hex.as_deref(), Some("abcd"));
+        assert_eq!(s.server_version, Some((1, 5, 0)));
+        assert_eq!(
+            (s.max_message_length, s.max_image_length, s.allow_html),
+            (5000, 131072, Some(false))
+        );
+        assert_eq!((s.welcome_text.as_str(), s.max_bandwidth), ("hi", 72000));
+        assert_eq!(s.users_in_channel(3).count(), 1);
+    }
+
+    #[test]
+    fn reset_clears_plugin_host_fields() {
+        let mut st = ClientState::new();
+        st.server_cert_sha1_hex = Some("x".into());
+        st.server_version_num = Some((1, 4, 0));
+        st.max_message_length = 1;
+        st.max_image_length = 1;
+        st.allow_html = Some(true);
+        st.max_bandwidth_bps = 1;
+        st.update_user(proto::UserState {
+            comment_hash: Some(vec![1]),
+            ..user_state(1)
+        });
+        st.reset();
+        assert!(st.server_cert_sha1_hex.is_none());
+        assert!(st.server_version_num.is_none());
+        assert_eq!(
+            (
+                st.max_message_length,
+                st.max_image_length,
+                st.max_bandwidth_bps
+            ),
+            (0, 0, 0)
+        );
+        assert!(st.allow_html.is_none());
+        assert!(st.user_blobs.is_empty() && st.channel_blobs.is_empty());
     }
 }

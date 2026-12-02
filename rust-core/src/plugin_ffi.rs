@@ -14,8 +14,9 @@
 //! MainActor is never blocked by a slow `mumble_init`. Binding and grant
 //! changes are non-blocking (applied on plugin-main).
 //!
-//! Methods documented as **STUB** return `PluginError::Unimplemented` until the
-//! owning module lands; everything else is live.
+//! Every method is live. Per-plugin failures of background enables
+//! (bootstrap auto-load, re-enable after an update install) are reported in
+//! `PluginInfo.error` until the next successful enable or a disable.
 
 use crate::plugin_host::binding::BindingPolicy;
 use crate::plugin_host::connections::ConnId;
@@ -24,8 +25,60 @@ use crate::plugin_host::ext::abi::{caps_to_names, names_to_caps};
 use crate::plugin_host::ext::services;
 use crate::plugin_host::loader::PluginKind;
 use crate::plugin_host::records::PluginRecord;
-use crate::plugin_host::{keycodes, manager, HostError, LoadedPlugin};
+use crate::plugin_host::{bundle, keycodes, manager, HostError, LegacyEntry, LoadedPlugin};
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// Last enable failure per plugin key (shown as `PluginInfo.error`).
+static LOAD_ERRORS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+/// Code-signing identity per plugin key, cached for the hash it was computed
+/// for: `key -> (sha256, identity)`.
+static SIGNING: Mutex<BTreeMap<String, (String, Option<String>)>> = Mutex::new(BTreeMap::new());
+
+/// Remember the outcome of an enable attempt for `PluginInfo.error`.
+fn note_enable_result(key: &str, result: &Result<(), HostError>) {
+    let mut errors = LOAD_ERRORS.lock();
+    match result {
+        Ok(()) => {
+            errors.remove(key);
+        }
+        Err(e) => {
+            errors.insert(key.to_string(), PluginError::from(e.clone()).to_string());
+        }
+    }
+}
+
+/// Refresh the cached signing identity of `key` for its current hash through
+/// the delegate (`SecStaticCode` in Swift). Blocking-ish: helper threads only,
+/// no host lock held.
+fn refresh_signing(key: &str) {
+    let Ok(Some((path, Some(sha)))) =
+        manager().with_records(|s| s.get(key).map(|r| (r.path.clone(), r.lib_sha256.clone())))
+    else {
+        return;
+    };
+    if SIGNING
+        .lock()
+        .get(key)
+        .is_some_and(|(cached, _)| *cached == sha)
+    {
+        return;
+    }
+    let Some(delegate) = manager().delegate() else {
+        return;
+    };
+    let identity = delegate.verify_code_signature(path.to_string_lossy().into_owned());
+    SIGNING.lock().insert(key.to_string(), (sha, identity));
+}
+
+/// Enable `key` and record the outcome (error text, signing identity).
+fn enable_and_note(key: &str) -> Result<(), HostError> {
+    let r = manager().enable(key);
+    refresh_signing(key);
+    note_enable_result(key, &r);
+    r
+}
 
 /// Run blocking host work on a fresh helper thread and await its result
 /// without blocking the caller's executor (runtime-agnostic oneshot).
@@ -277,6 +330,26 @@ pub trait PluginUiDelegate: Send + Sync {
 pub struct PluginManagerFfi {}
 
 fn record_to_info(rec: &PluginRecord, loaded: Option<&Arc<LoadedPlugin>>) -> PluginInfo {
+    let legacy = if loaded.is_none() {
+        manager().legacy_plugin(&rec.key)
+    } else {
+        None
+    };
+    let mut info = record_to_info_with(rec, loaded, legacy.as_ref());
+    info.error = LOAD_ERRORS.lock().get(&rec.key).cloned();
+    info.signing = SIGNING
+        .lock()
+        .get(&rec.key)
+        .filter(|(sha, _)| rec.lib_sha256.as_deref() == Some(sha.as_str()))
+        .and_then(|(_, id)| id.clone());
+    info
+}
+
+fn record_to_info_with(
+    rec: &PluginRecord,
+    loaded: Option<&Arc<LoadedPlugin>>,
+    legacy: Option<&LegacyEntry>,
+) -> PluginInfo {
     let features = loaded.map(|p| p.symbols.features()).unwrap_or(0);
     let mut feature_names = Vec::new();
     if features & crate::plugin_host::mumble_ffi::Feature::POSITIONAL != 0 {
@@ -285,10 +358,14 @@ fn record_to_info(rec: &PluginRecord, loaded: Option<&Arc<LoadedPlugin>>) -> Plu
     if features & crate::plugin_host::mumble_ffi::Feature::AUDIO != 0 {
         feature_names.push("audio".to_string());
     }
+    if legacy.is_some() {
+        feature_names.push("positional".to_string());
+    }
     PluginInfo {
         key: rec.key.clone(),
         name: loaded
             .map(|p| p.name.clone())
+            .or_else(|| legacy.map(|l| l.name.clone()).filter(|n| !n.is_empty()))
             .or_else(|| rec.name.clone())
             .unwrap_or_else(|| rec.key.clone()),
         version: rec.version.clone(),
@@ -296,12 +373,16 @@ fn record_to_info(rec: &PluginRecord, loaded: Option<&Arc<LoadedPlugin>>) -> Plu
         description: rec.description.clone(),
         path: rec.path.to_string_lossy().into_owned(),
         enabled: rec.enabled,
-        loaded: loaded.is_some(),
+        loaded: loaded.is_some() || legacy.is_some(),
         api_version: loaded.map(|p| {
             let v = p.api_version;
             format!("{}.{}.{}", v.major, v.minor, v.patch)
         }),
-        kind: loaded.map(|p| p.symbols.kind()).unwrap_or(None).into(),
+        kind: if legacy.is_some() {
+            PluginApiKind::Legacy
+        } else {
+            loaded.map(|p| p.symbols.kind()).unwrap_or(None).into()
+        },
         features: feature_names,
         requested_caps: loaded
             .and_then(|p| p.attachment())
@@ -358,8 +439,10 @@ impl PluginManagerFfi {
     /// Load `plugins.json`, migrate legacy `ClientPreferences.pluginPaths`
     /// and, unless `safe_mode` (Option held at launch), auto-load enabled
     /// plugins (per-plugin failures such as `TrustRequired` go to
-    /// `PluginInfo.error` and do not fail bootstrap). Returns the plugin list.
-    /// Auto-loading is **STUB** until the loader lands.
+    /// `PluginInfo.error` and do not fail bootstrap). Libraries in Mumble's
+    /// own plugin folders that have no record yet are added disabled with
+    /// `found_in_mumble` set (read-only scan; never auto-enabled). Returns the
+    /// plugin list.
     pub async fn bootstrap(
         &self,
         legacy_paths: Vec<String>,
@@ -373,10 +456,41 @@ impl PluginManagerFfi {
                 .into_iter()
                 .map(std::path::PathBuf::from)
                 .collect();
+            let found = bundle::scan_mumble_plugin_dirs();
             m.with_records(|s| {
                 s.migrate_legacy_paths(&paths, true);
+                for path in found {
+                    if let Some(r) = s.records().iter().find(|r| r.path == path) {
+                        if !r.found_in_mumble {
+                            let key = r.key.clone();
+                            if let Some(r) = s.get_mut(&key) {
+                                r.found_in_mumble = true;
+                            }
+                        }
+                        continue;
+                    }
+                    s.upsert(PluginRecord {
+                        found_in_mumble: true,
+                        ..PluginRecord::for_path(path)
+                    });
+                }
                 s.save()
             })??;
+            if !safe_mode {
+                let enabled: Vec<String> = m.with_records(|s| {
+                    s.records()
+                        .iter()
+                        .filter(|r| r.enabled)
+                        .map(|r| r.key.clone())
+                        .collect()
+                })?;
+                for key in enabled {
+                    if let Err(e) = enable_and_note(&key) {
+                        eprintln!("[plugins] auto-load of {key} failed: {e}");
+                    }
+                }
+            }
+            m.notify_plugins_changed();
             Ok(())
         })
         .await?;
@@ -408,50 +522,57 @@ impl PluginManagerFfi {
     }
 
     /// Install a `.mumble_plugin` bundle or plain library (extraction,
-    /// hashing and a validation load run off the caller's thread). **STUB**.
+    /// hashing and a validation load run off the caller's thread).
+    ///
+    /// Installing a new version of an already installed plugin (same record
+    /// key, or same `<slug>/` install folder) updates that record in place:
+    /// the user's switches, grants, binding and trust decision are kept (the
+    /// new hash needs trusting again), a running instance is disabled and,
+    /// if it was enabled, re-enabled from the new files (failures such as
+    /// `TrustRequired` go to `PluginInfo.error`), and the old version's
+    /// folder is deleted.
     pub async fn install(&self, path: String) -> Result<PluginInfo, PluginError> {
         off_thread(move || {
-            let dir = crate::plugin_host::bundle::default_plugins_dir()
+            let dir = bundle::default_plugins_dir()
                 .ok_or_else(|| PluginError::Io("no data directory".into()))?;
-            let installed = crate::plugin_host::bundle::install(std::path::Path::new(&path), &dir)?;
-            let info = record_to_info(&installed.record, None);
-            manager().with_records(|s| {
-                s.upsert(installed.record);
-                s.save()
-            })??;
-            manager().notify_plugins_changed();
-            Ok(info)
+            install_into(std::path::Path::new(&path), &dir)
         })
         .await
     }
 
     /// Load and initialise a plugin. Fails with `TrustRequired(sha256)` when
     /// the library is not trusted for its current hash (first enable or the
-    /// file changed). **STUB** until the loader lands.
+    /// file changed); `PluginInfo.signing` then carries the signing identity
+    /// for the trust dialog. Legacy positional plugins are registered with
+    /// the positional poller.
     pub async fn enable(&self, key: String) -> Result<(), PluginError> {
-        off_thread(move || Ok(manager().enable(&key)?)).await
+        off_thread(move || {
+            let r = enable_and_note(&key);
+            manager().notify_plugins_changed();
+            Ok(r?)
+        })
+        .await
     }
 
     /// Shut a plugin down (it stays mapped; re-enable gets a new id).
     pub async fn disable(&self, key: String) -> Result<(), PluginError> {
-        off_thread(move || Ok(manager().disable(&key)?)).await
+        off_thread(move || {
+            LOAD_ERRORS.lock().remove(&key);
+            manager().disable(&key)?;
+            manager().notify_plugins_changed();
+            Ok(())
+        })
+        .await
     }
 
-    /// Disable and forget a plugin (files of installed bundles are removed by
-    /// the bundle module). Removal of files is **STUB**.
+    /// Disable and forget a plugin. Files Swimble installed (the
+    /// `<slug>/<version>/` folder under the plugins directory) are deleted;
+    /// libraries added from elsewhere (or found in Mumble's folders) are
+    /// never touched. The library stays mapped until Swimble quits.
     pub async fn remove(&self, key: String) -> Result<(), PluginError> {
         off_thread(move || {
-            let m = manager();
-            if m.plugin_by_key(&key).is_some() {
-                m.disable(&key)?;
-            }
-            m.with_records(|s| {
-                s.remove(&key)
-                    .ok_or_else(|| HostError::NotFound(key.clone()))?;
-                s.save()
-            })??;
-            m.notify_plugins_changed();
-            Ok(())
+            let dir = bundle::default_plugins_dir();
+            remove_from(&key, dir.as_deref())
         })
         .await
     }
@@ -582,6 +703,28 @@ impl PluginManagerFfi {
         keys: Vec<String>,
     ) -> Result<(), PluginError> {
         Ok(services::settings::settings_changed(&plugin_key, keys)?)
+    }
+
+    /// The user edited setting `key` of a plugin in the native settings page:
+    /// validate `value_json` against the schema, persist it and notify the
+    /// plugin (`SETTINGS_CHANGED`). Swift never writes `settings.json` itself.
+    pub fn settings_user_set(
+        &self,
+        plugin_key: String,
+        key: String,
+        value_json: String,
+    ) -> Result<(), PluginError> {
+        Ok(services::settings::user_set(
+            &plugin_key,
+            &key,
+            &value_json,
+        )?)
+    }
+
+    /// JSON object of a plugin's stored setting values (for the native
+    /// settings page; schema defaults apply to absent keys).
+    pub fn settings_values(&self, plugin_key: String) -> Result<String, PluginError> {
+        Ok(services::settings::values_json(&plugin_key)?)
     }
 
     /// Answer to `request_permissions`: `granted` are the capabilities the
@@ -755,5 +898,417 @@ impl PluginManagerFfi {
     /// Diagnostics: events dropped because the plugin event queue overflowed.
     pub fn dropped_event_count(&self) -> u64 {
         manager().events.dropped()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Install / remove helpers (blocking; helper threads only)
+// ---------------------------------------------------------------------------
+
+/// The `<slug>/` folder a record's install directory lives in.
+fn slug_dir(rec: &PluginRecord, plugins_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    bundle::installed_dir(rec, plugins_dir).and_then(|d| d.parent().map(|p| p.to_path_buf()))
+}
+
+/// See [`PluginManagerFfi::install`].
+fn install_into(
+    source: &std::path::Path,
+    plugins_dir: &std::path::Path,
+) -> Result<PluginInfo, PluginError> {
+    let m = manager();
+    let installed = bundle::install(source, plugins_dir)?;
+    let mut rec = installed.record;
+    let new_slug = installed.dir.parent().map(|p| p.to_path_buf());
+    let previous = m.with_records(|s| {
+        s.records()
+            .iter()
+            .find(|r| {
+                r.key == rec.key || (new_slug.is_some() && slug_dir(r, plugins_dir) == new_slug)
+            })
+            .cloned()
+    })?;
+    let mut reenable = false;
+    if let Some(old) = &previous {
+        // Keep the user's decisions; the new hash still has to be trusted.
+        rec.key = old.key.clone();
+        rec.enabled = old.enabled;
+        rec.positional_enabled = old.positional_enabled;
+        rec.keyboard_enabled = old.keyboard_enabled;
+        rec.audio_hooks_enabled = old.audio_hooks_enabled;
+        rec.binding = old.binding;
+        rec.follow_focus = old.follow_focus;
+        rec.extension_enabled = old.extension_enabled;
+        rec.grants = old.grants.clone();
+        rec.trusted_sha256 = old.trusted_sha256.clone();
+        rec.found_in_mumble = old.found_in_mumble;
+        if m.plugin_by_key(&old.key).is_some() || m.legacy_plugin(&old.key).is_some() {
+            m.disable(&old.key)?;
+            reenable = old.enabled;
+        }
+    }
+    let key = rec.key.clone();
+    m.with_records(|s| {
+        s.upsert(rec.clone());
+        s.save()
+    })??;
+    if let Some(old) = &previous {
+        if bundle::installed_dir(old, plugins_dir)
+            .zip(std::fs::canonicalize(&installed.dir).ok())
+            .is_some_and(|(o, n)| o != n)
+        {
+            if let Err(e) = bundle::remove_installed(old, plugins_dir) {
+                eprintln!("[plugins] could not delete the previous version of {key}: {e}");
+            }
+        }
+    }
+    LOAD_ERRORS.lock().remove(&key);
+    refresh_signing(&key);
+    if reenable {
+        // The record keeps enabled = true either way; a failure is shown.
+        let _ = enable_and_note(&key);
+    }
+    m.notify_plugins_changed();
+    let rec = m
+        .with_records(|s| s.get(&key).cloned())?
+        .ok_or_else(|| PluginError::NotFound(key.clone()))?;
+    let loaded = m.plugin_by_key(&key);
+    Ok(record_to_info(&rec, loaded.as_ref()))
+}
+
+/// See [`PluginManagerFfi::remove`].
+fn remove_from(key: &str, plugins_dir: Option<&std::path::Path>) -> Result<(), PluginError> {
+    let m = manager();
+    m.disable(key)?;
+    let rec = m.with_records(|s| -> Result<PluginRecord, HostError> {
+        let rec = s
+            .remove(key)
+            .ok_or_else(|| HostError::NotFound(key.to_string()))?;
+        s.save()?;
+        Ok(rec)
+    })??;
+    LOAD_ERRORS.lock().remove(key);
+    SIGNING.lock().remove(key);
+    if let Some(dir) = plugins_dir {
+        if let Err(e) = bundle::remove_installed(&rec, dir) {
+            eprintln!("[plugins] could not delete the files of {key}: {e}");
+        }
+    }
+    m.notify_plugins_changed();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin_host::loader::fixtures::{build, LIB_EXT};
+    use crate::plugin_host::positional;
+    use crate::plugin_host::testing::fake_lock;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    /// Point the global manager at a fresh `plugins.json` in a tempdir.
+    fn fresh_records() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        manager()
+            .load_records(dir.path().join("plugins.json"))
+            .unwrap();
+        dir
+    }
+
+    fn record(key: &str) -> PluginRecord {
+        manager()
+            .with_records(|s| s.get(key).cloned())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn add_record(path: &Path, trusted: bool) -> String {
+        let mut rec = PluginRecord::for_path(path);
+        if trusted {
+            rec.trusted_sha256 = Some(crate::plugin_host::records::sha256_file(path).unwrap());
+        }
+        let key = rec.key.clone();
+        manager()
+            .with_records(|s| {
+                s.upsert(rec);
+                s.save()
+            })
+            .unwrap()
+            .unwrap();
+        key
+    }
+
+    fn info(key: &str) -> PluginInfo {
+        PluginManagerFfi::new()
+            .list_plugins()
+            .into_iter()
+            .find(|i| i.key == key)
+            .unwrap()
+    }
+
+    fn write_bundle(path: &Path, lib: &Path, version: &str) {
+        let lib_name = format!("libupd.{LIB_EXT}");
+        let os = bundle::native_os();
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<bundle version="1.0.0">
+  <assets><plugin os="{os}" arch="universal">{lib_name}</plugin></assets>
+  <name>Update Test</name>
+  <version>{version}</version>
+</bundle>"#
+        );
+        let f = std::fs::File::create(path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        z.start_file("manifest.xml", opts).unwrap();
+        z.write_all(xml.as_bytes()).unwrap();
+        z.start_file(lib_name.as_str(), opts).unwrap();
+        z.write_all(&std::fs::read(lib).unwrap()).unwrap();
+        z.finish().unwrap();
+    }
+
+    fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn enable_failures_show_in_plugin_info_until_cleared() {
+        let _g = fake_lock();
+        let _dir = fresh_records();
+        let lib = build("probe_plugin.c", "ffi_err", &["PLUGIN_NAME=\"FfiErr\""]);
+        let key = add_record(&lib, false);
+        let r = enable_and_note(&key);
+        assert!(matches!(r, Err(HostError::TrustRequired { .. })));
+        let i = info(&key);
+        assert!(!i.loaded);
+        assert!(
+            i.error.as_deref().unwrap_or("").contains("must be trusted"),
+            "{:?}",
+            i.error
+        );
+        // Trust it: the next enable succeeds and clears the error.
+        let sha = record(&key).lib_sha256.unwrap();
+        manager()
+            .with_records(|s| s.get_mut(&key).unwrap().trusted_sha256 = Some(sha))
+            .unwrap();
+        enable_and_note(&key).unwrap();
+        let i = info(&key);
+        assert!(i.loaded && i.enabled);
+        assert_eq!(i.error, None);
+        assert_eq!(i.kind, PluginApiKind::Modern);
+        assert_eq!(i.name, "FfiErr");
+        manager().disable(&key).unwrap();
+        assert!(!info(&key).loaded);
+    }
+
+    #[test]
+    fn legacy_plugins_enable_through_the_manager() {
+        let _g = fake_lock();
+        let _dir = fresh_records();
+        let lib = build("legacy_plugin.cpp", "ffi_legacy", &[]);
+        let key = add_record(&lib, true);
+        manager()
+            .with_records(|s| s.get_mut(&key).unwrap().positional_enabled = true)
+            .unwrap();
+        enable_and_note(&key).unwrap();
+        let entry = manager().legacy_plugin(&key).expect("legacy entry");
+        assert!(entry.handle.is_some());
+        let i = info(&key);
+        assert!(i.loaded && i.enabled, "{i:?}");
+        assert_eq!(i.kind, PluginApiKind::Legacy);
+        assert!(i.name.starts_with("Legacy Fixture"), "{}", i.name);
+        assert_eq!(i.features, vec!["positional".to_string()]);
+        assert_eq!(i.error, None);
+        // Polled: frames arrive from the shim.
+        wait_for("legacy frame", || {
+            positional::current().is_some_and(|f| f.context.starts_with(b"Legacy Fixture"))
+        });
+        // Enabling again is a no-op; the path-loaded positional plugin reuses
+        // the manager's instance instead of opening a second one.
+        enable_and_note(&key).unwrap();
+        let canon = std::fs::canonicalize(&lib).unwrap();
+        assert!(manager().legacy_active_for(&canon));
+        crate::plugins::load(lib.to_str().unwrap()).unwrap();
+        assert!(!crate::plugins::legacy_path_loaded(&canon));
+        crate::plugins::unload();
+        assert!(manager().legacy_plugin(&key).is_some(), "still enabled");
+
+        manager().disable(&key).unwrap();
+        assert!(manager().legacy_plugin(&key).is_none());
+        assert!(!info(&key).loaded);
+        assert!(!record(&key).enabled);
+        wait_for("legacy unlinked", || {
+            positional::current().is_none_or(|f| !f.context.starts_with(b"Legacy Fixture"))
+        });
+
+        // The reverse: path-loaded first, enabling from the list is refused.
+        crate::plugins::load(lib.to_str().unwrap()).unwrap();
+        assert!(crate::plugins::legacy_path_loaded(&canon));
+        let r = enable_and_note(&key);
+        assert!(matches!(r, Err(HostError::Denied(_))), "{r:?}");
+        assert!(info(&key).error.is_some());
+        crate::plugins::unload();
+    }
+
+    #[test]
+    fn install_updates_in_place_and_remove_deletes_files() {
+        let _g = fake_lock();
+        let records_dir = fresh_records();
+        let plugins = records_dir.path().join("Plugins");
+        let work = tempfile::tempdir().unwrap();
+        let lib_v1 = build("probe_plugin.c", "ffi_upd_v1", &["PLUGIN_NAME=\"Upd\""]);
+        let lib_v2 = build("probe_plugin.c", "ffi_upd_v2", &["PLUGIN_NAME=\"Upd2\""]);
+
+        // v1: fresh record, disabled and untrusted.
+        let src1 = work.path().join("v1.mumble_plugin");
+        write_bundle(&src1, &lib_v1, "1.0.0");
+        let i1 = install_into(&src1, &plugins).unwrap();
+        assert!(!i1.enabled && !i1.trusted);
+        assert_eq!(i1.version.as_deref(), Some("1.0.0"));
+        let key = i1.key.clone();
+        let dir1 = plugins.join("update-test").join("1.0.0");
+        assert!(dir1.is_dir());
+
+        // The user trusts, grants and enables it.
+        let sha1 = record(&key).lib_sha256.unwrap();
+        manager()
+            .with_records(|s| {
+                let r = s.get_mut(&key).unwrap();
+                r.trusted_sha256 = Some(sha1.clone());
+                r.grants = vec!["ui".into()];
+                r.keyboard_enabled = true;
+            })
+            .unwrap();
+        enable_and_note(&key).unwrap();
+        assert!(info(&key).loaded);
+
+        // v2 (different library): same record, settings kept, old folder
+        // gone, re-enable needs the new hash trusted.
+        let src2 = work.path().join("v2.mumble_plugin");
+        write_bundle(&src2, &lib_v2, "2.0.0");
+        let i2 = install_into(&src2, &plugins).unwrap();
+        assert_eq!(i2.key, key);
+        assert_eq!(i2.version.as_deref(), Some("2.0.0"));
+        assert!(i2.enabled, "stays enabled");
+        assert!(!i2.loaded, "new hash is not trusted yet");
+        assert!(i2.error.as_deref().unwrap_or("").contains("trusted"));
+        assert_eq!(i2.granted_caps, vec!["ui".to_string()]);
+        assert!(i2.keyboard);
+        assert!(!dir1.exists(), "old version deleted");
+        let dir2 = plugins.join("update-test").join("2.0.0");
+        assert!(dir2.is_dir());
+        let count = manager().with_records(|s| s.records().len()).unwrap();
+        assert_eq!(count, 1, "no duplicate record");
+        assert_eq!(record(&key).trusted_sha256.as_deref(), Some(sha1.as_str()));
+
+        // Trusting the new hash and enabling loads it from the new folder.
+        let sha2 = record(&key).lib_sha256.unwrap();
+        assert_ne!(sha1, sha2);
+        manager()
+            .with_records(|s| s.get_mut(&key).unwrap().trusted_sha256 = Some(sha2))
+            .unwrap();
+        enable_and_note(&key).unwrap();
+        let p = manager().plugin_by_key(&key).unwrap();
+        assert!(p.path.starts_with(&dir2), "{}", p.path.display());
+        assert_eq!(info(&key).name, "Upd2");
+
+        // Remove: disabled, record gone, files deleted (slug folder too).
+        remove_from(&key, Some(&plugins)).unwrap();
+        assert!(manager().plugin_by_key(&key).is_none());
+        assert!(manager().with_records(|s| s.get(&key).is_none()).unwrap());
+        assert!(!plugins.join("update-test").exists());
+        assert!(matches!(
+            remove_from(&key, Some(&plugins)),
+            Err(PluginError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn remove_never_deletes_foreign_libraries() {
+        let _g = fake_lock();
+        let records_dir = fresh_records();
+        let plugins = records_dir.path().join("Plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        // A library the user added from elsewhere.
+        let work = tempfile::tempdir().unwrap();
+        let foreign = work.path().join(format!("libforeign.{LIB_EXT}"));
+        std::fs::copy(build("probe_plugin.c", "ffi_foreign", &[]), &foreign).unwrap();
+        let key = add_record(&foreign, false);
+        remove_from(&key, Some(&plugins)).unwrap();
+        assert!(foreign.is_file());
+        // A folder inside Plugins without an owner marker is kept too.
+        let stray: PathBuf = plugins.join("stray").join("1.0");
+        std::fs::create_dir_all(&stray).unwrap();
+        let lib = stray.join(format!("libstray.{LIB_EXT}"));
+        std::fs::write(&lib, b"x").unwrap();
+        let key = add_record(&lib, false);
+        remove_from(&key, Some(&plugins)).unwrap();
+        assert!(lib.is_file());
+    }
+
+    #[test]
+    fn reinstalling_a_plain_library_keeps_its_record() {
+        let _g = fake_lock();
+        let records_dir = fresh_records();
+        let plugins = records_dir.path().join("Plugins");
+        let work = tempfile::tempdir().unwrap();
+        let src = work.path().join(format!("libplainre.{LIB_EXT}"));
+        std::fs::copy(build("probe_plugin.c", "ffi_plain_re", &[]), &src).unwrap();
+        let i1 = install_into(&src, &plugins).unwrap();
+        manager()
+            .with_records(|s| s.get_mut(&i1.key).unwrap().grants = vec!["storage".into()])
+            .unwrap();
+        let i2 = install_into(&src, &plugins).unwrap();
+        assert_eq!(i1.key, i2.key);
+        assert_eq!(i2.granted_caps, vec!["storage".to_string()]);
+        assert_eq!(manager().with_records(|s| s.records().len()).unwrap(), 1);
+        assert!(Path::new(&i2.path).is_file());
+    }
+
+    #[test]
+    fn bootstrap_auto_loads_enabled_plugins_unless_safe_mode() {
+        let _g = fake_lock();
+        let _dir = fresh_records();
+        let good = build("probe_plugin.c", "ffi_boot_ok", &["PLUGIN_NAME=\"BootOk\""]);
+        let untrusted = build("probe_plugin.c", "ffi_boot_untrusted", &[]);
+        let k_good = add_record(&good, true);
+        let k_bad = add_record(&untrusted, false);
+        manager()
+            .with_records(|s| {
+                s.get_mut(&k_good).unwrap().enabled = true;
+                s.get_mut(&k_bad).unwrap().enabled = true;
+            })
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let ffi = PluginManagerFfi::new();
+
+        // Safe mode: nothing loads.
+        let list = rt.block_on(ffi.bootstrap(vec![], true)).unwrap();
+        let g = list.iter().find(|i| i.key == k_good).unwrap();
+        assert!(g.enabled && !g.loaded);
+
+        let list = rt.block_on(ffi.bootstrap(vec![], false)).unwrap();
+        let g = list.iter().find(|i| i.key == k_good).unwrap();
+        assert!(g.loaded && g.error.is_none(), "{g:?}");
+        let b = list.iter().find(|i| i.key == k_bad).unwrap();
+        assert!(!b.loaded && b.enabled);
+        assert!(b.error.as_deref().unwrap_or("").contains("trusted"));
+
+        // disable clears the error; remove disables a running plugin.
+        rt.block_on(ffi.disable(k_bad.clone())).unwrap();
+        assert_eq!(info(&k_bad).error, None);
+        assert!(!record(&k_bad).enabled);
+        manager().set_safe_mode(false);
+        manager().disable(&k_good).unwrap();
     }
 }

@@ -5,12 +5,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &["proto/Mumble.proto", "proto/MumbleUDP.proto"],
         &["proto/"],
     )?;
-    println!("cargo:rerun-if-changed=native/plugin_host.cpp");
     println!("cargo:rerun-if-changed=native/MumblePlugin.h");
+    println!("cargo:rerun-if-changed=native/legacy_plugin.cpp");
+    println!("cargo:rerun-if-changed=native/mumble_legacy_plugin.h");
     cc::Build::new()
         .cpp(true)
         .std("c++17")
-        .file("native/plugin_host.cpp")
+        .file("native/legacy_plugin.cpp")
         .compile("swimble_plugins");
     Ok(())
 }

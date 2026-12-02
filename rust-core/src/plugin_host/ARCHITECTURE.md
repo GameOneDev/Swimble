@@ -5,9 +5,11 @@ with Mumble 1.5-compatible behaviour, and offers the optional **Swimble
 Extension ABI v1** (`include/swimble_plugin.h`) on top. Swift talks to it only
 through `src/plugin_ffi.rs` (uniffi).
 
-The old host (`src/plugins.rs` + `native/plugin_host.cpp`) still serves
-positional plugins until workstream D replaces it. Nothing here is wired into
-`client.rs` yet (workstream C).
+All workstreams (A–G) are integrated. `client.rs` registers every connection
+as a `HostConnection` and posts `HostEvent`s; `src/plugins.rs` is now only the
+thin "Advanced audio → positional plugin" path on top of this host (the old
+`native/plugin_host.cpp` is gone). Swift (workstream H) still has to adopt the
+new `plugin_ffi` surface.
 
 ## Module map
 
@@ -21,22 +23,22 @@ positional plugins until workstream D replaces it. Nothing here is wired into
 | `connections.rs` | done, frozen | `HostConnection` trait (only way to touch a live connection), snapshots, `ConnectionRegistry`. |
 | `events.rs` | done, frozen | `HostEvent`, two-lane `EventSink` (reliable unbounded + droppable bounded, merged in posting order), `post_rt` for audio threads. |
 | `binding.rs` | done | Pure binding state machine (BoundConnection / AllConnections), runtime `set_policy`, `Delivery::Replay`. |
-| `bridge.rs` | done (forwards to stubs) | Internal Swift ↔ Rust media bridge (`include/swimble_bridge.h`): video table install, capture frame delivery. |
+| `bridge.rs` | done | Internal Swift ↔ Rust media bridge (`include/swimble_bridge.h`): video table install, capture frame delivery. |
 | `records.rs` | done | `plugins.json` store, atomic save, legacy-path migration. |
 | `host_mirror.rs` | done | Lock-free copies of Swift-owned values. |
 | `keycodes.rs` | done | `kVK_*` → `MUMBLE_KC_*`. |
-| `loader.rs` | **stub** (types done) | `dlopen` once per realpath+inode, symbol rules, Mach-O arch check, validation probe. |
-| `api_v1.rs` | **partial** | Negotiation and both tables done; `freeMemory`, `getActiveServerConnection`, `isConnectionSynchronized` done; 35 entry points stubbed (exact signatures). |
-| `bundle.rs` | **stub** (types done) | `.mumble_plugin` manifest + `<swimble>` block, install, Mumble-folder scan. |
-| `positional.rs` | **partial** | Frame type + lock-free publish/read done; poller stubbed. |
-| `audio_hooks.rs` | **stub** | Audio hooks with time budget. |
-| `legacy.rs` | **stub** | `getMumblePlugin` path through a libc++ shim. |
+| `loader.rs` | done | `dlopen` once per realpath+inode (replaced-on-disk detection), `classify` (Mumble symbol rules, positional all-or-nothing), Mach-O/ELF arch check, validation `probe` (no init). |
+| `api_v1.rs` | done | Negotiation, both tables, all 38 entry points with exact error codes; `validate_plugin_data` shared with `swimble.net`. Write-backs are optimistic (mirror + delegate). |
+| `bundle.rs` | done | `.mumble_plugin` manifest + `<swimble>` block, zip-safe install with owner markers, `installed_dir`/`remove_installed`, Mumble-folder scan. |
+| `positional.rs` | done | Poller on plugin-main (modern + legacy sources), lock-free publish/read, context/identity on change. |
+| `audio_hooks.rs` | done | Audio hooks for the bound connection with a per-plugin time budget. |
+| `legacy.rs` | done | `getMumblePlugin`/`getMumblePlugin2` through `native/legacy_plugin.cpp`. Enabled from the plugin list via `PluginManager::enable` (legacy entries, positional only) or path-loaded via `crate::plugins`. |
 | `ext/abi.rs` | done, frozen | `#[repr(C)]` mirror of `swimble_plugin.h`. Layout-tested. |
-| `ext/mod.rs` | done except `to_swimble_event` | `HostInstance`, `get_service`/`release`/`log`, buffers, `ffi_status`/`ffi_status_cap`/`ffi_status_buf`, `try_attach`/`detach`, `OwnedEvent`, `lifecycle_event`, `binding_changed_event`, `server_action_result_event`. |
+| `ext/mod.rs` | done | `HostInstance`, `get_service`/`release`/`log`, buffers, `ffi_status`/`ffi_status_cap`/`ffi_status_buf`, `try_attach`/`detach`, `OwnedEvent`, `lifecycle_event`, `binding_changed_event`, `server_action_result_event`. |
 | `ext/ui_tree.rs` | done | `sui/1` model, validator, patching, slot names (`include/sui-1.md`). |
-| `ext/services/*.rs` | **stubs** | One file per service; each documents its contract and the host-side hooks other modules call. `vtable()` returns `None` until implemented. |
+| `ext/services/*.rs` | done | One file per service (core, connections, net, permissions, storage, settings, timers, ui, prompts, notify, overlay, shortcuts, chat, server_actions, video, capture, audio); each documents its contract and host-side hooks. `PluginManager` calls `stop_services` on disable and on `mumble_init` failure. |
 | `testing.rs` | done | `FakeConnection`, fake plugin exports, `RecordingDelegate`, C layout/constant comparison, clang-AST signature comparison, header compile checks. |
-| `../plugin_ffi.rs` | interface done | `PluginManagerFfi` (lifecycle methods `async`), `PluginUiDelegate`, `PluginInfo`, `ChatCommand`, `UiTree`, `PluginError`. Methods that depend on stubs return `PluginError::Unimplemented`. |
+| `../plugin_ffi.rs` | done | `PluginManagerFfi` (lifecycle methods `async`), `PluginUiDelegate`, `PluginInfo`, `ChatCommand`, `UiTree`, `PluginError`. Bootstrap auto-load + Mumble-folder scan, install-as-update (keeps the record and user decisions, deletes the old version), remove deletes installed files, `PluginInfo.error`/`signing`. Swift side (WS H) not done. |
 
 ## Threading model
 
@@ -123,6 +125,8 @@ positional plugins until workstream D replaces it. Nothing here is wired into
 
 ## Parallel work split
 
+*(Historical: all of A–G are done and integrated; H — Swift — remains.)*
+
 Each workstream owns the listed files exclusively. Shared files (`mod.rs`,
 `dispatcher.rs`, `curator.rs`, `ids.rs`, `binding.rs`, `records.rs`,
 `host_mirror.rs`, `keycodes.rs`, `ext/ui_tree.rs`, `testing.rs`, the frozen
@@ -171,3 +175,14 @@ editing them.
 constant and header compile tests (need `cc`/`c++`) and the signature tests
 (need `clang`; skipped with a notice when it is missing). Tests that use the fake plugin exports or the global
 manager hold `testing::fake_lock()`.
+
+Integration tests (C fixtures compiled with `cc`/`c++` at test time):
+`tests/plugin_api.rs` (every Mumble API function through a real plugin),
+`tests/ext_core.rs`, `tests/extension_ui.rs`, `tests/media_services.rs`
+(extension services), and against the local Murmur on 127.0.0.1:64738
+`tests/plugin_data_murmur.rs` (event order, plugin data, server actions with
+the fake plugin) and `tests/plugin_e2e_murmur.rs` (the full production path:
+`plugins.json` → trust → `loader` → `PluginManager::enable` → two real
+`MumbleClient`s → `sendData` round trip). The Murmur tests skip with a notice
+when the server is unreachable or ignores the client; run Murmur with
+`autobanAttempts=0` so repeated test connections from 127.0.0.1 are not banned.

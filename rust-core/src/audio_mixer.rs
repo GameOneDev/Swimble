@@ -1,14 +1,112 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::plugin_host::audio_hooks::{self, HookKind};
+use crate::plugin_host::connections::ConnId;
 use crate::voice_packet::{ClientVoicePacket, ServerVoicePacket};
 use crate::TalkingState;
+use std::sync::Mutex;
 
 const SAMPLE_RATE: u32 = 48000;
 const FRAME_SIZE: usize = 960; // 20ms Opus packets reduce encoding/transport overhead
 const BITRATE_BPS: i32 = 64000;
 const TALKING_TIMEOUT: Duration = Duration::from_millis(350);
 const PRIORITY_SPEAKER_ATTENUATION: f32 = 0.125; // -18 dB standard Mumble attenuation
+/// Largest block `render` produces (`render_buffer` is stereo).
+const MAX_RENDER_FRAMES: usize = 8192;
+
+/// Where the current listener position comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenerSource {
+    None,
+    Manual,
+    Plugin,
+    Link,
+}
+
+fn link_frame(f: &crate::plugin_host::positional::PositionalFrame) -> crate::positional::LinkFrame {
+    crate::positional::LinkFrame {
+        avatar: f.avatar_pos,
+        camera: f.camera_pos,
+        front: f.camera_dir,
+        top: f.camera_axis,
+        context: f.context.clone(),
+        identity: f.identity.clone(),
+    }
+}
+
+/// One user's mono 48 kHz audio for the current block (three-phase render).
+#[derive(Default)]
+pub struct FetchedUser {
+    pub session: u32,
+    pub is_speech: bool,
+    /// Left/right gain applied in the mix phase.
+    pub gains: [f32; 2],
+    /// Buffer (capacity reused); the valid part is `pcm[..len]`.
+    pub pcm: Vec<f32>,
+    pub len: usize,
+}
+
+/// Output of [`AudioMixer::render_decode`].
+pub struct Fetched {
+    pub frames: usize,
+    users: Vec<FetchedUser>,
+    used: usize,
+}
+
+impl Fetched {
+    /// The users with audio this block.
+    pub fn active(&self) -> &[FetchedUser] {
+        &self.users[..self.used]
+    }
+    pub fn active_mut(&mut self) -> &mut [FetchedUser] {
+        &mut self.users[..self.used]
+    }
+}
+
+/// Three-phase render of one block for the client's mixer: decode (locked)
+/// → `onAudioSourceFetched` hooks (unlocked) → mix (locked) →
+/// `onAudioOutputAboutToPlay` hooks (unlocked) → queue (locked). Plugins never
+/// run under the mixer mutex. Without hooks for `conn` it is a single locked
+/// [`AudioMixer::render`].
+pub fn render_shared(
+    mixer: &Mutex<AudioMixer>,
+    frames: usize,
+    deafened: bool,
+    conn: Option<ConnId>,
+) {
+    let lock = || mixer.lock().unwrap_or_else(|e| e.into_inner());
+    let hooked = conn.filter(|&c| {
+        audio_hooks::has_hooks(c, HookKind::SourceFetched)
+            || audio_hooks::has_hooks(c, HookKind::OutputAboutToPlay)
+    });
+    let Some(conn) = hooked else {
+        lock().render(frames, deafened);
+        return;
+    };
+    let mut fetched = lock().render_decode(frames);
+    for u in fetched.active_mut() {
+        let len = u.len;
+        audio_hooks::on_audio_source_fetched(
+            conn,
+            &mut u.pcm[..len],
+            1,
+            SAMPLE_RATE,
+            u.is_speech,
+            u.session,
+        );
+    }
+    let mut mix = {
+        let mut m = lock();
+        m.render_mix(&fetched);
+        m.recycle(fetched);
+        m.take_mix()
+    };
+    audio_hooks::on_audio_output_about_to_play(conn, &mut mix, 2, SAMPLE_RATE);
+    // Charge each plugin its source + output time for this block, once.
+    audio_hooks::end_render_frame(conn);
+    lock().push_output(mix, deafened);
+}
 
 pub struct UserAudioState {
     pub session_id: u32,
@@ -70,11 +168,17 @@ pub struct AudioMixer {
     jitter_samples: usize,
     link: Option<crate::positional::MumbleLink>,
     listener: Option<crate::positional::LinkFrame>,
-    pub plugin: Option<crate::plugins::PositionalPlugin>,
+    listener_source: ListenerSource,
     pub manual_listener: Option<crate::positional::LinkFrame>,
     pub distance_settings: [f32; 4],
     self_priority_talking: bool,
     render_buffer: Vec<f32>,
+    /// Frames rendered by the last `render_mix`.
+    render_frames: usize,
+    /// Reusable per-user buffers of the three-phase render.
+    fetch_pool: Vec<FetchedUser>,
+    /// Reusable stereo buffer handed out for the output hook.
+    output_scratch: Vec<f32>,
     frame_size: usize,
     requested_bitrate: u32,
     server_bandwidth: u32,
@@ -98,11 +202,14 @@ impl AudioMixer {
             jitter_samples: 480,
             link: None,
             listener: None,
-            plugin: None,
+            listener_source: ListenerSource::None,
             manual_listener: None,
             distance_settings: [1.0, 50.0, 0.0, 0.25],
             self_priority_talking: false,
             render_buffer: vec![0.0; 16384],
+            render_frames: 0,
+            fetch_pool: Vec::new(),
+            output_scratch: Vec::with_capacity(16384),
             frame_size: FRAME_SIZE,
             requested_bitrate: 64000,
             server_bandwidth: 0,
@@ -298,12 +405,22 @@ impl AudioMixer {
         }
     }
 
+    /// Refresh the listener: manual placement, else the positional plugin
+    /// frame (read lock-free from `plugin_host::positional`; the plugin is
+    /// polled on plugin-main, never under this mutex), else Mumble Link.
+    /// Returns the context/identity to advertise in `UserState`.
     pub fn poll_link(&mut self) -> Option<(Vec<u8>, String)> {
-        self.listener = self
-            .manual_listener
-            .clone()
-            .or_else(|| self.plugin.as_mut().and_then(|p| p.read()))
-            .or_else(|| self.link.as_mut().and_then(|link| link.read()));
+        let (listener, source) = if let Some(manual) = self.manual_listener.clone() {
+            (Some(manual), ListenerSource::Manual)
+        } else if let Some(frame) = crate::plugin_host::positional::current() {
+            (Some(link_frame(&frame)), ListenerSource::Plugin)
+        } else if let Some(frame) = self.link.as_mut().and_then(|link| link.read()) {
+            (Some(frame), ListenerSource::Link)
+        } else {
+            (None, ListenerSource::None)
+        };
+        self.listener = listener;
+        self.listener_source = source;
         self.listener
             .as_ref()
             .map(|l| (l.context.clone(), l.identity.clone()))
@@ -313,12 +430,10 @@ impl AudioMixer {
         match &self.listener {
             Some(l) => format!(
                 "Source: {}\nAvatar: {:?}\nCamera: {:?}\nFront: {:?}\nContext: {:?}\nIdentity: {}",
-                if self.manual_listener.is_some() {
-                    "Manual"
-                } else if self.plugin.is_some() {
-                    "Native plugin"
-                } else {
-                    "Mumble Link"
+                match self.listener_source {
+                    ListenerSource::Manual => "Manual",
+                    ListenerSource::Plugin => "Native plugin",
+                    _ => "Mumble Link",
                 },
                 l.avatar,
                 l.camera,
@@ -327,11 +442,8 @@ impl AudioMixer {
                 l.identity
             ),
             None => format!(
-                "No active position source.\nPlugin: {}\nLink attached: {}",
-                self.plugin
-                    .as_ref()
-                    .map(|p| p.path.as_str())
-                    .unwrap_or("none"),
+                "No active position source.\nPlugins:\n{}\nLink attached: {}",
+                crate::plugin_host::positional::poller().diagnostics(),
                 self.link.is_some()
             ),
         }
@@ -361,7 +473,18 @@ impl AudioMixer {
 
     /// Stereo interleaved 48kHz output, summing concurrent speakers once per block.
     /// Render only on hardware demand: no mixer timer or work while disconnected.
+    /// Single-lock variant without plugin hooks (see [`render_shared`]).
     pub fn render(&mut self, frames: usize, deafened: bool) {
+        let fetched = self.render_decode(frames);
+        self.render_mix(&fetched);
+        self.recycle(fetched);
+        let frames = self.render_frames;
+        self.push_output_from_buffer(frames, deafened);
+    }
+
+    /// Phase 1 (locked): update gains/priming, decode and take up to
+    /// `frames` samples of every primed user out of its jitter queue.
+    pub fn render_decode(&mut self, frames: usize) -> Fetched {
         let priority =
             self.self_priority_talking || self.users.values().any(|u| u.priority && u.is_talking);
         for u in self.users.values_mut() {
@@ -395,7 +518,13 @@ impl AudioMixer {
             }
         }
         let frames = frames.min(self.render_buffer.len() / 2);
-        self.render_buffer[..frames * 2].fill(0.0);
+        let mut fetched = Fetched {
+            frames,
+            users: Vec::new(),
+            used: 0,
+        };
+        std::mem::swap(&mut fetched.users, &mut self.fetch_pool);
+        let mut slot = 0;
         for u in self.users.values_mut() {
             if !u.primed {
                 continue;
@@ -439,24 +568,121 @@ impl AudioMixer {
                         .map(|&s| if s.is_finite() { s } else { 0.0 }),
                 );
             }
-            for i in 0..frames {
-                let Some(sample) = u.jitter_queue.pop_front() else {
-                    break;
-                };
-                for c in 0..2 {
-                    self.render_buffer[i * 2 + c] += sample * u.render_gains[c];
-                }
+            if slot == fetched.users.len() {
+                fetched.users.push(FetchedUser::default());
             }
+            let out = &mut fetched.users[slot];
+            slot += 1;
+            out.session = u.session_id;
+            // Like Mumble's AudioOutput::mix: every user source is speech
+            // (false is for samples), including the jitter-queue tail played
+            // after the talking state ended.
+            out.is_speech = true;
+            out.gains = u.render_gains;
+            if out.pcm.len() < frames {
+                out.pcm.resize(frames.max(MAX_RENDER_FRAMES), 0.0);
+            }
+            let take = frames.min(u.jitter_queue.len());
+            for (dst, src) in out.pcm[..take].iter_mut().zip(u.jitter_queue.drain(..take)) {
+                *dst = src;
+            }
+            out.len = take;
             if !u.is_talking && u.packets.is_empty() && u.jitter_queue.is_empty() {
                 u.primed = false;
                 u.sequence = None;
                 u.last_arrival = None;
             }
         }
+        fetched.used = slot;
+        fetched
+    }
+
+    /// Phase 3a (locked): sum the (possibly hook-modified) user audio with
+    /// their gains and mix the plugin playback sources into the render buffer.
+    pub fn render_mix(&mut self, fetched: &Fetched) {
+        let frames = fetched.frames.min(self.render_buffer.len() / 2);
+        self.render_frames = frames;
+        self.render_buffer[..frames * 2].fill(0.0);
+        for u in fetched.active() {
+            for (i, &sample) in u.pcm[..u.len.min(frames)].iter().enumerate() {
+                let sample = if sample.is_finite() { sample } else { 0.0 };
+                for c in 0..2 {
+                    self.render_buffer[i * 2 + c] += sample * u.gains[c];
+                }
+            }
+        }
+        crate::plugin_host::ext::services::audio::mix_local(
+            &mut self.render_buffer[..frames * 2],
+            2,
+        );
+    }
+
+    /// Give phase-1 buffers back for reuse.
+    pub fn recycle(&mut self, mut fetched: Fetched) {
+        if self.fetch_pool.is_empty() {
+            std::mem::swap(&mut self.fetch_pool, &mut fetched.users);
+        }
+    }
+
+    /// Phase 3b (locked): copy the mix out for the unlocked output hook.
+    pub fn take_mix(&mut self) -> Vec<f32> {
+        let mut out = std::mem::take(&mut self.output_scratch);
+        out.clear();
+        out.extend_from_slice(&self.render_buffer[..self.render_frames * 2]);
+        out
+    }
+
+    /// Phase 5 (locked): soft-clip and queue a (hook-processed) mix.
+    pub fn push_output(&mut self, mix: Vec<f32>, deafened: bool) {
+        for &sample in &mix {
+            let s = if deafened || !sample.is_finite() {
+                0.0
+            } else {
+                soft_clip(sample)
+            };
+            let _ = self.speaker_producer.push(s);
+        }
+        self.output_scratch = mix;
+    }
+
+    fn push_output_from_buffer(&mut self, frames: usize, deafened: bool) {
         for &sample in &self.render_buffer[..frames * 2] {
             let _ = self
                 .speaker_producer
                 .push(if deafened { 0.0 } else { soft_clip(sample) });
+        }
+    }
+
+    /// Mic PCM before encoding: run the `onAudioInput` hooks of `conn` (as
+    /// 16-bit PCM, like Mumble) and mix plugin audio sources transmitted on
+    /// `conn` in place. Call *without* the mixer lock, only for audio the
+    /// transmission gate lets through (`is_speech`) or for local use.
+    pub fn process_capture(conn: Option<ConnId>, samples: &mut [f32], is_speech: bool) {
+        let Some(conn) = conn else { return };
+        if audio_hooks::has_hooks(conn, HookKind::Input) {
+            let mut pcm: Vec<i16> = samples
+                .iter()
+                .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
+                .collect();
+            if audio_hooks::on_audio_input(conn, &mut pcm, 1, SAMPLE_RATE, is_speech) {
+                for (dst, &src) in samples.iter_mut().zip(&pcm) {
+                    *dst = src as f32 / 32768.0;
+                }
+            }
+        }
+        if !is_speech {
+            // The gate is closed: plugin audio queued for this period is
+            // dropped like microphone audio instead of being sent late.
+            crate::plugin_host::ext::services::audio::discard_transmitted(conn, samples.len());
+        }
+        if is_speech && crate::plugin_host::ext::services::audio::mix_transmitted(conn, samples) {
+            for s in samples.iter_mut() {
+                *s = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
         }
     }
 
@@ -521,7 +747,11 @@ mod tests {
             assert_eq!(c.pop().unwrap(), 0.0);
         }
         // Unmuting is equally immediate, and keeps the packet's own adjustment.
-        m.users.get_mut(&1).unwrap().jitter_queue.extend(std::iter::repeat_n(0.4, 960));
+        m.users
+            .get_mut(&1)
+            .unwrap()
+            .jitter_queue
+            .extend(std::iter::repeat_n(0.4, 960));
         m.users.get_mut(&1).unwrap().volume_adjustment = 0.5;
         m.set_user_local_volume(1, 1.0);
         m.render(480, false);
@@ -633,6 +863,331 @@ mod tests {
         assert!(mixer.bitrate() < 32000);
         assert_eq!(mixer.push_mic_pcm(&[0.1; 960], 0).len(), 2);
     }
+    // -- three-phase render and plugin hooks ---------------------------------
+
+    use crate::plugin_host::audio_hooks::{install_for_test, HookTarget};
+    use crate::plugin_host::connections::HostConnection;
+    use crate::plugin_host::dispatcher::plugin_main;
+    use crate::plugin_host::ids::PluginId;
+    use crate::plugin_host::loader::{self, fixtures::build, Library};
+    use crate::plugin_host::testing::{fake_lock, FakeConnection};
+    use crate::plugin_host::{manager, Activation, LoadedPlugin};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::Arc;
+
+    static UNDER_TEST: AtomicPtr<Mutex<AudioMixer>> = AtomicPtr::new(std::ptr::null_mut());
+    static LOCK_WAS_FREE: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn probe_source(
+        p: *mut f32,
+        n: u32,
+        _c: u16,
+        _r: u32,
+        _s: bool,
+        _u: u32,
+    ) -> bool {
+        let m = &*UNDER_TEST.load(Ordering::SeqCst);
+        LOCK_WAS_FREE.store(m.try_lock().is_ok(), Ordering::SeqCst);
+        for i in 0..n as usize {
+            *p.add(i) *= 0.5;
+        }
+        true
+    }
+
+    #[test]
+    fn hooks_run_outside_the_mixer_lock_and_change_the_mix() {
+        let _g = fake_lock();
+        let (mut m, mut c) = fixture();
+        m.users.insert(1, speaker(1, 0.4));
+        let mixer: &'static Mutex<AudioMixer> = Box::leak(Box::new(Mutex::new(m)));
+        UNDER_TEST.store(mixer as *const _ as *mut _, Ordering::SeqCst);
+        install_for_test(vec![HookTarget {
+            plugin: PluginId(900),
+            conn: 77,
+            input: None,
+            source: Some(probe_source),
+            output: None,
+            budget: Arc::default(),
+        }]);
+        render_shared(mixer, 480, false, Some(ConnId(77)));
+        assert!(LOCK_WAS_FREE.load(Ordering::SeqCst));
+        for _ in 0..960 {
+            assert!((c.pop().unwrap() - 0.2).abs() < 1e-6);
+        }
+        // Another connection's audio is not hooked.
+        mixer
+            .lock()
+            .unwrap()
+            .users
+            .get_mut(&1)
+            .unwrap()
+            .jitter_queue
+            .extend(std::iter::repeat_n(0.4, 480));
+        render_shared(mixer, 480, false, Some(ConnId(78)));
+        for _ in 0..960 {
+            assert!((c.pop().unwrap() - 0.4).abs() < 1e-6);
+        }
+        install_for_test(vec![]);
+    }
+
+    #[test]
+    fn deafened_and_non_finite_hook_output_is_silenced() {
+        let (mut m, mut c) = fixture();
+        m.users.insert(1, speaker(1, 0.4));
+        let f = m.render_decode(480);
+        assert_eq!(f.active().len(), 1);
+        assert_eq!(f.active()[0].len, 480);
+        assert_eq!(f.active()[0].session, 1);
+        assert!(!m.users[&1].is_talking);
+        assert!(f.active()[0].is_speech);
+        m.render_mix(&f);
+        m.recycle(f);
+        let mut mix = m.take_mix();
+        assert_eq!(mix.len(), 960);
+        mix[0] = f32::NAN;
+        m.push_output(mix, false);
+        assert_eq!(c.pop().unwrap(), 0.0);
+        for _ in 1..960 {
+            assert!((c.pop().unwrap() - 0.4).abs() < 1e-6);
+        }
+        m.users
+            .get_mut(&1)
+            .unwrap()
+            .jitter_queue
+            .extend(std::iter::repeat_n(0.4, 480));
+        render_shared(&Mutex::new(m), 480, true, None);
+        for _ in 0..960 {
+            assert_eq!(c.pop().unwrap(), 0.0);
+        }
+    }
+
+    struct Fixture {
+        plugin: Arc<LoadedPlugin>,
+        lib: Arc<Library>,
+        conn: ConnId,
+        _fake: Arc<FakeConnection>,
+    }
+
+    impl Fixture {
+        fn counter(&self, name: &str) -> i32 {
+            let c = std::ffi::CString::new(name).unwrap();
+            // SAFETY: fixture exports `int name(void)`.
+            unsafe {
+                let p = libc::dlsym(self.lib.handle as *mut libc::c_void, c.as_ptr());
+                assert!(!p.is_null(), "{name}");
+                let f: unsafe extern "C" fn() -> i32 = std::mem::transmute(p);
+                f()
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = manager().deactivate(self.plugin.id);
+        }
+    }
+
+    fn hook_fixture(source: &str, variant: &str) -> Fixture {
+        let m = manager();
+        let fake = FakeConnection::new();
+        fake.update(|s| s.synchronized = true);
+        let dyn_conn: Arc<dyn HostConnection> = fake.clone();
+        let conn = m.connections.register(&dyn_conn, 1);
+        let lib = loader::open(&build(source, variant, &[])).unwrap();
+        let symbols = loader::resolve(&lib).unwrap();
+        let key = format!("test:{variant}");
+        let plugin = m
+            .activate(Activation {
+                key: key.clone(),
+                path: lib.realpath.clone(),
+                symbols,
+                library: Some(Arc::clone(&lib)),
+                granted_caps: 0,
+                extension_allowed: false,
+                positional_enabled: false,
+                keyboard_enabled: false,
+                audio_hooks_enabled: true,
+                binding: crate::plugin_host::binding::BindingPolicy::BoundConnection,
+                follow_focus: false,
+            })
+            .unwrap();
+        if plugin.audio_connection() != Some(conn) {
+            m.bind_to_connection(&key, conn).unwrap();
+            plugin_main().call_api(|| ()).unwrap();
+        }
+        assert_eq!(plugin.audio_connection(), Some(conn));
+        Fixture {
+            plugin,
+            lib,
+            conn,
+            _fake: fake,
+        }
+    }
+
+    #[test]
+    fn audio_invert_fixture_inverts_input_sources_and_output() {
+        let _g = fake_lock();
+        let fx = hook_fixture("audio_invert.c", "audio_invert");
+        // onAudioInput: 16-bit mono 48 kHz, only for the bound connection.
+        let mut mic = vec![0.5f32; 960];
+        AudioMixer::process_capture(Some(ConnId(fx.conn.raw() + 1000)), &mut mic, true);
+        assert_eq!(fx.counter("fixture_input_calls"), 0);
+        AudioMixer::process_capture(None, &mut mic, true);
+        assert_eq!(mic[0], 0.5);
+        AudioMixer::process_capture(Some(fx.conn), &mut mic, true);
+        assert_eq!(fx.counter("fixture_input_calls"), 1);
+        assert_eq!(fx.counter("fixture_last_frames"), 960);
+        assert_eq!(fx.counter("fixture_last_channels"), 1);
+        assert_eq!(fx.counter("fixture_last_rate"), 48000);
+        assert_eq!(fx.counter("fixture_last_speech"), 1);
+        assert!(mic.iter().all(|&s| (s + 0.5).abs() < 1e-3), "{}", mic[0]);
+
+        // onAudioSourceFetched negates the user, onAudioOutputAboutToPlay the
+        // mix: a lone speaker comes out twice inverted, a source alone once.
+        let (mut m, mut c) = fixture();
+        m.users.insert(9, speaker(9, 0.4));
+        let mixer = Mutex::new(m);
+        render_shared(&mixer, 480, false, Some(fx.conn));
+        assert_eq!(fx.counter("fixture_source_calls"), 1);
+        assert_eq!(fx.counter("fixture_last_user"), 9);
+        // Buffered speech of a user no longer flagged talking is still speech
+        // (Mumble passes isSpeech = true for every user source).
+        assert_eq!(fx.counter("fixture_last_speech"), 1);
+        assert_eq!(fx.counter("fixture_output_calls"), 1);
+        assert_eq!(fx.counter("fixture_last_frames"), 480);
+        assert_eq!(fx.counter("fixture_last_channels"), 2);
+        for _ in 0..960 {
+            assert!((c.pop().unwrap() - 0.4).abs() < 1e-6);
+        }
+        let mut pcm = [0.25f32; 4];
+        assert!(crate::plugin_host::audio_hooks::on_audio_source_fetched(
+            fx.conn, &mut pcm, 1, 48000, true, 9
+        ));
+        assert_eq!(pcm, [-0.25; 4]);
+        // Silence (no primed users) still reaches the output hook.
+        render_shared(&mixer, 480, false, Some(fx.conn));
+        assert_eq!(fx.counter("fixture_output_calls"), 2);
+        // Toggling the audio-hook switch removes it.
+        fx.plugin.set_audio_hooks_enabled(false);
+        // Off plugin-main the rebuild is posted to plugin-main; flush it.
+        plugin_main().call_api(|| ()).unwrap();
+        render_shared(&mixer, 480, false, Some(fx.conn));
+        assert_eq!(fx.counter("fixture_output_calls"), 2);
+        fx.plugin.set_audio_hooks_enabled(true);
+        plugin_main().call_api(|| ()).unwrap();
+        render_shared(&mixer, 480, false, Some(fx.conn));
+        assert_eq!(fx.counter("fixture_output_calls"), 3);
+        // Disabled plugins are dropped from the hook list.
+        let id = fx.plugin.id;
+        drop(fx);
+        assert!(crate::plugin_host::audio_hooks::budget(id).is_none());
+    }
+
+    #[test]
+    fn sleeping_fixture_is_bypassed_after_repeated_overruns() {
+        use crate::plugin_host::audio_hooks::{budget, OVERRUN_LIMIT};
+        let _g = fake_lock();
+        let fx = hook_fixture("audio_sleep.c", "audio_sleep");
+        let (m, mut c) = fixture();
+        let mixer = Mutex::new(m);
+        for _ in 0..OVERRUN_LIMIT {
+            render_shared(&mixer, 480, false, Some(fx.conn));
+            while c.pop().is_ok() {}
+        }
+        assert!(budget(fx.plugin.id).unwrap().bypassed());
+        assert_eq!(fx.counter("fixture_calls"), OVERRUN_LIMIT as i32);
+        // Bypassed: no further calls and the mix is untouched (no +0.25).
+        render_shared(&mixer, 480, false, Some(fx.conn));
+        for _ in 0..960 {
+            assert_eq!(c.pop().unwrap(), 0.0);
+        }
+        let mut mic = vec![0.1f32; 960];
+        AudioMixer::process_capture(Some(fx.conn), &mut mic, true);
+        assert_eq!(fx.counter("fixture_calls"), OVERRUN_LIMIT as i32);
+        // Binding changes keep the bypass (budget survives refresh).
+        crate::plugin_host::audio_hooks::refresh();
+        plugin_main().call_api(|| ()).unwrap();
+        assert!(budget(fx.plugin.id).unwrap().bypassed());
+    }
+
+    #[test]
+    fn no_hook_runs_during_or_after_mumble_shutdown() {
+        use std::sync::atomic::AtomicBool;
+        let _g = fake_lock();
+        let fx = hook_fixture("audio_sleep.c", "audio_sleep_shutdown");
+        let conn = fx.conn;
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let (m, mut c) = fixture();
+                let mixer = Mutex::new(m);
+                let mut mic = vec![0.1f32; 480];
+                while !stop.load(Ordering::SeqCst) {
+                    render_shared(&mixer, 480, false, Some(conn));
+                    AudioMixer::process_capture(Some(conn), &mut mic, true);
+                    while c.pop().is_ok() {}
+                }
+            })
+        };
+        // Deactivate while a 10 ms hook is executing on the worker.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while fx.counter("fixture_in_hook") == 0 {
+            assert!(Instant::now() < deadline, "hook never ran");
+            std::thread::yield_now();
+        }
+        manager().deactivate(fx.plugin.id).unwrap();
+        // Keep rendering with whatever snapshot the worker holds.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        assert!(fx.counter("fixture_calls") >= 1);
+        assert_eq!(fx.counter("fixture_shutdown_during_hook"), 0);
+        assert_eq!(fx.counter("fixture_calls_after_shutdown"), 0);
+        assert!(crate::plugin_host::audio_hooks::budget(fx.plugin.id).is_none());
+    }
+
+    unsafe extern "C" fn fast_input_hook(
+        _p: *mut i16,
+        _n: u32,
+        _c: u16,
+        _r: u32,
+        _s: bool,
+    ) -> bool {
+        false
+    }
+    unsafe extern "C" fn sleepy_output_hook(_p: *mut f32, _n: u32, _c: u16, _r: u32) -> bool {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        false
+    }
+
+    #[test]
+    fn fast_input_hook_cannot_keep_a_slow_output_hook_alive() {
+        use crate::plugin_host::audio_hooks::OVERRUN_LIMIT;
+        let _g = fake_lock();
+        let budget = Arc::default();
+        install_for_test(vec![HookTarget {
+            plugin: PluginId(901),
+            conn: 79,
+            input: Some(fast_input_hook),
+            source: None,
+            output: Some(sleepy_output_hook),
+            budget: Arc::clone(&budget),
+        }]);
+        let (m, mut c) = fixture();
+        let mixer = Mutex::new(m);
+        let mut mic = vec![0.1f32; 480];
+        for _ in 0..OVERRUN_LIMIT {
+            AudioMixer::process_capture(Some(ConnId(79)), &mut mic, true);
+            render_shared(&mixer, 480, false, Some(ConnId(79)));
+            AudioMixer::process_capture(Some(ConnId(79)), &mut mic, false);
+            while c.pop().is_ok() {}
+        }
+        let b: &crate::plugin_host::audio_hooks::HookBudget = &budget;
+        assert!(b.bypassed());
+        install_for_test(vec![]);
+    }
+
     #[test]
     fn render_cost_for_ten_simultaneous_speakers() {
         let (mut m, mut c) = fixture();

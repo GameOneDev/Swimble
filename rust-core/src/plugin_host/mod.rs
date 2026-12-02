@@ -11,8 +11,10 @@
 //! * [`HostError`] — the error type of every host operation, convertible to
 //!   Mumble error codes and Swimble status codes.
 //!
-//! Nothing here is wired into `client.rs` yet; `crate::plugins` and
-//! `native/plugin_host.cpp` keep serving positional plugins until replaced.
+//! `client.rs` registers every connection as a [`connections::HostConnection`]
+//! and posts [`events::HostEvent`]s; Swift drives everything else through
+//! `crate::plugin_ffi`. `crate::plugins` is the thin "Advanced audio →
+//! positional plugin" path on top of this host.
 
 pub mod api_v1;
 pub mod audio_hooks;
@@ -548,10 +550,28 @@ impl LoadedPlugin {
                 return;
             }
         }
+        let need = ext::event_required_caps(ev);
+        if att.instance.granted_caps() & need != need {
+            return;
+        }
         if let Some(owned) = ext::to_swimble_event(ev) {
             att.deliver(&owned.as_abi());
         }
     }
+}
+
+/// Withdraw everything an extension instance published or started through
+/// its services (UI trees, shortcuts, prompts, chat hooks, timers, surfaces,
+/// capture streams, audio sources, pending permission requests). Runs before
+/// `on_detach`, with no host lock held, on both the disable path and the
+/// `mumble_init`-failure path.
+fn stop_services(inst: &ext::HostInstance) {
+    ext::services::ui::clear_plugin(inst);
+    ext::services::timers::cancel_all(inst);
+    ext::services::video::end_all(inst);
+    ext::services::capture::stop_all(inst);
+    ext::services::audio::destroy_all(inst);
+    ext::services::permissions::forget_plugin(inst);
 }
 
 // ---------------------------------------------------------------------------
@@ -586,6 +606,20 @@ pub struct PluginManager {
     records: Mutex<Option<RecordStore>>,
     delegate: RwLock<Option<Arc<dyn PluginUiDelegate>>>,
     safe_mode: AtomicBool,
+    /// Legacy (`getMumblePlugin`) plugins enabled from the plugin list, by
+    /// record key. They have no plugin id or Mumble API; they only feed the
+    /// positional poller.
+    legacy: Mutex<BTreeMap<String, LegacyEntry>>,
+}
+
+/// A legacy plugin enabled through [`PluginManager::enable`].
+#[derive(Clone, Debug)]
+pub struct LegacyEntry {
+    pub realpath: PathBuf,
+    pub name: String,
+    pub description: String,
+    /// Poller handle; `None` while positional audio is switched off for it.
+    pub handle: Option<u64>,
 }
 
 impl Default for PluginManager {
@@ -625,6 +659,7 @@ impl PluginManager {
             records: Mutex::new(None),
             delegate: RwLock::new(None),
             safe_mode: AtomicBool::new(false),
+            legacy: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -742,7 +777,7 @@ impl PluginManager {
     /// changed on disk) nothing is loaded and [`HostError::TrustRequired`] is
     /// returned so Swift can show the trust dialog (plan §1.6).
     pub fn enable(&'static self, key: &str) -> Result<(), HostError> {
-        if self.plugin_by_key(key).is_some() {
+        if self.plugin_by_key(key).is_some() || self.legacy_plugin(key).is_some() {
             return Ok(());
         }
         let path = self
@@ -766,7 +801,10 @@ impl PluginManager {
             return Err(HostError::TrustRequired { sha256 });
         }
         let lib = loader::open(&rec.path)?;
-        let symbols = loader::resolve(&lib)?;
+        let (kind, symbols) = loader::classify(&lib)?;
+        if kind == loader::PluginKind::Legacy {
+            return self.enable_legacy(&rec, &lib);
+        }
         let granted = ext::abi::names_to_caps(&rec.grants);
         let plugin = self.activate(Activation {
             key: rec.key.clone(),
@@ -799,10 +837,77 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Enable a legacy plugin: validate it through the shim and register it
+    /// with the positional poller (if positional audio is on for it).
+    fn enable_legacy(
+        &'static self,
+        rec: &records::PluginRecord,
+        lib: &Arc<Library>,
+    ) -> Result<(), HostError> {
+        if crate::plugins::legacy_path_loaded(&lib.realpath) {
+            return Err(HostError::Denied(format!(
+                "{} is already loaded as the positional plugin (Advanced audio); unload it there first",
+                lib.realpath.display()
+            )));
+        }
+        let plugin = legacy::load(lib)?;
+        let (name, description) = (plugin.name.clone(), plugin.description.clone());
+        let handle = if rec.positional_enabled {
+            Some(positional::start_legacy(plugin))
+        } else {
+            drop(plugin);
+            None
+        };
+        self.legacy.lock().insert(
+            rec.key.clone(),
+            LegacyEntry {
+                realpath: lib.realpath.clone(),
+                name: name.clone(),
+                description: description.clone(),
+                handle,
+            },
+        );
+        self.with_records(|s| {
+            if let Some(r) = s.get_mut(&rec.key) {
+                r.enabled = true;
+                if !name.is_empty() {
+                    r.name = Some(name);
+                }
+                if r.description.is_none() && !description.is_empty() {
+                    r.description = Some(description);
+                }
+            }
+            s.save()
+        })??;
+        self.notify_plugins_changed();
+        Ok(())
+    }
+
+    /// A legacy plugin enabled from the plugin list, by record key.
+    pub fn legacy_plugin(&self, key: &str) -> Option<LegacyEntry> {
+        self.legacy.lock().get(key).cloned()
+    }
+
+    /// Whether the legacy library at `realpath` is enabled (and polled) from
+    /// the plugin list.
+    pub fn legacy_active_for(&self, realpath: &std::path::Path) -> bool {
+        self.legacy
+            .lock()
+            .values()
+            .any(|e| e.handle.is_some() && e.realpath == realpath)
+    }
+
     /// Disable the plugin with key `key` (see [`Self::deactivate`]).
     pub fn disable(&'static self, key: &str) -> Result<(), HostError> {
         if let Some(p) = self.plugin_by_key(key) {
             self.deactivate(p.id)?;
+        }
+        let legacy = self.legacy.lock().remove(key);
+        if let Some(entry) = legacy {
+            if let Some(h) = entry.handle {
+                positional::stop_legacy(h);
+            }
+            self.notify_plugins_changed();
         }
         let _ = self.with_records(|s| {
             if let Some(r) = s.get_mut(key) {
@@ -822,6 +927,21 @@ impl PluginManager {
         if !is_plugin_main() {
             return plugin_main()
                 .call_api_timeout(LIFECYCLE_TIMEOUT, move || self.activate(req))?;
+        }
+        // A library image is never activated twice (plugins keep global
+        // state such as their id; a second mumble_shutdown would tear down
+        // the first instance).
+        if let Some(lib) = &req.library {
+            if let Some(other) = self.plugins().into_iter().find(|p| {
+                p.state() != PluginState::Shutdown
+                    && p.library.as_ref().is_some_and(|l| Arc::ptr_eq(l, lib))
+            }) {
+                return Err(HostError::Denied(format!(
+                    "{} is already active as {}",
+                    req.path.display(),
+                    other.key
+                )));
+            }
         }
         let syms = req.symbols;
         if syms.kind().is_none() {
@@ -909,6 +1029,9 @@ impl PluginManager {
             // live across the plugin callback in `detach`.
             let att = plugin.ext.lock().take();
             if let Some(att) = att {
+                // Withdraw UI trees, shortcuts, prompts and chat hooks the
+                // plugin published from inside mumble_init.
+                stop_services(att.instance);
                 ext::detach(&att);
             }
             plugin.set_state(PluginState::Shutdown);
@@ -945,6 +1068,8 @@ impl PluginManager {
             return Err(HostError::InvalidPluginId);
         }
         plugin.set_state(PluginState::ShuttingDown);
+        // No audio hook may run during or after mumble_shutdown.
+        audio_hooks::quiesce(id);
         positional::stop(&plugin);
         if let Some(f) = plugin.symbols.shutdown {
             // SAFETY: plugin export, plugin-main.
@@ -955,12 +1080,7 @@ impl PluginManager {
         // plugin's on_detach runs (capture stop waits for sink callbacks).
         let att = plugin.ext.lock().take();
         if let Some(att) = att {
-            let inst = att.instance;
-            ext::services::ui::clear_plugin(inst);
-            ext::services::timers::cancel_all(inst);
-            ext::services::video::end_all(inst);
-            ext::services::capture::stop_all(inst);
-            ext::services::audio::destroy_all(inst);
+            stop_services(att.instance);
             ext::detach(&att);
         }
         plugin.set_state(PluginState::Shutdown);

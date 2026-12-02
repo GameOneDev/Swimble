@@ -533,12 +533,196 @@ pub fn server_action_result_event(
     )
 }
 
+/// Capability bits a plugin needs to receive the extension form of `event`
+/// (0 = none). Incoming/outgoing text messages need `SWIMBLE_CAP_CHAT_READ`.
+pub fn event_required_caps(event: &HostEvent) -> u64 {
+    match event {
+        HostEvent::TextMessage { .. } => SWIMBLE_CAP_CHAT_READ,
+        _ => 0,
+    }
+}
+
+fn user_field_name(f: super::events::UserField) -> &'static str {
+    use super::events::UserField::*;
+    match f {
+        Name => "name",
+        Channel => "channel",
+        Mute => "mute",
+        Deaf => "deaf",
+        SelfMute => "self_mute",
+        SelfDeaf => "self_deaf",
+        Suppressed => "suppressed",
+        PrioritySpeaker => "priority",
+        Recording => "recording",
+        Comment => "comment",
+        Texture => "texture",
+        ListeningChannels => "listening",
+    }
+}
+
+fn channel_field_name(f: super::events::ChannelField) -> &'static str {
+    use super::events::ChannelField::*;
+    match f {
+        Name => "name",
+        Parent => "parent",
+        Description => "description",
+        Position => "position",
+        Links => "links",
+        Permissions => "permissions",
+        MaxUsers => "max_users",
+    }
+}
+
+/// Name of a `MUMBLE_TM_*` transmission mode in `TRANSMISSION` payloads.
+pub fn transmission_mode_name(mode: i32) -> &'static str {
+    use super::mumble_ffi::TransmissionMode::*;
+    match mode {
+        CONTINOUS => "continuous",
+        VOICE_ACTIVATION => "voice_activation",
+        PUSH_TO_TALK => "push_to_talk",
+        _ => "unknown",
+    }
+}
+
 /// Convert a host event to its ABI form for extension plugins (see the
-/// event table in `swimble_plugin.h`). **STUB**: returns `None` (nothing
-/// delivered) until implemented.
+/// event table in `swimble_plugin.h`).
+///
+/// Mapping (connection / id / value / json):
+/// * `UserStateChanged` → `USER_STATE`: conn / session / 0 /
+///   `{"changed":[field names],"user":{get_user object}|null}` (the user is
+///   read from the connection's current snapshot; `null` once gone).
+///   Field names: name, channel, mute, deaf, self_mute, self_deaf,
+///   suppressed, priority, recording, comment, texture, listening.
+/// * `ChannelStateChanged` → `CHANNEL_STATE`: conn / channel / 0 /
+///   `{"changed":[...],"channel":{get_channel object}|null}`. Field names:
+///   name, parent, description, position, links, permissions, max_users.
+/// * `TextMessage` → `TEXT_MESSAGE`: conn / 0 / `SWIMBLE_TEXTF_INCOMING` or
+///   `_OUTGOING` / `{"actor":session|null,"channels","users","trees","html"}`
+///   (requires `SWIMBLE_CAP_CHAT_READ`, see [`event_required_caps`]; filter
+///   requests with `SWIMBLE_TEXTF_FILTER` are produced by the chat service).
+/// * `TransmissionChanged` → `TRANSMISSION`: conn / 0 / 1 talking /
+///   `{"mode":"continuous|voice_activation|push_to_talk","talking":bool}`.
+/// * `FocusChanged` → `FOCUSED_CONNECTION`: new or -1 / 0 / old or -1 / `{}`.
+/// * `AppState` → `APP_STATE`: -1 / 0 / 1 foreground / `{"foreground":bool}`.
+/// * `ServerActionResult` → `SERVER_ACTION_RESULT` (normally routed through
+///   [`server_action_result_event`]; mapped here for completeness).
+///
+/// `None` for events that extension plugins already receive another way:
+/// `ServerConnected/Synchronized/Disconnected` become `CONNECTION_STATE`
+/// through the binding state machine ([`lifecycle_event`]; mapping them here
+/// too would deliver them twice and bypass rebinding), and the remaining
+/// Mumble-callback events (user/channel added/removed/entered/exited/renamed,
+/// talking state, plugin data, keys) arrive as the plugin's Mumble callbacks.
 pub fn to_swimble_event(event: &HostEvent) -> Option<OwnedEvent> {
-    let _ = event;
-    None
+    use serde_json::{json, Value};
+    use services::connections::{channel_value, user_value};
+    let snapshot =
+        |c: super::connections::ConnId| super::manager().connections.get(c).map(|c| c.snapshot());
+    let ev = match event {
+        HostEvent::UserStateChanged { conn, user, fields } => {
+            let changed: Vec<&str> = fields.iter().map(|f| user_field_name(*f)).collect();
+            let u = snapshot(*conn)
+                .and_then(|s| s.user(*user).map(user_value))
+                .unwrap_or(Value::Null);
+            OwnedEvent::new(
+                SWIMBLE_EV_USER_STATE,
+                conn.raw(),
+                u64::from(*user),
+                0,
+                json!({ "changed": changed, "user": u }).to_string(),
+            )
+        }
+        HostEvent::ChannelStateChanged {
+            conn,
+            channel,
+            fields,
+        } => {
+            let changed: Vec<&str> = fields.iter().map(|f| channel_field_name(*f)).collect();
+            let c = snapshot(*conn)
+                .and_then(|s| s.channel(*channel).map(channel_value))
+                .unwrap_or(Value::Null);
+            OwnedEvent::new(
+                SWIMBLE_EV_CHANNEL_STATE,
+                conn.raw(),
+                // Channel ids are non-negative; keep the bit pattern otherwise.
+                *channel as u32 as u64,
+                0,
+                json!({ "changed": changed, "channel": c }).to_string(),
+            )
+        }
+        HostEvent::TextMessage {
+            conn,
+            actor,
+            channels,
+            trees,
+            users,
+            html,
+            outgoing,
+        } => OwnedEvent::new(
+            SWIMBLE_EV_TEXT_MESSAGE,
+            conn.raw(),
+            0,
+            if *outgoing {
+                SWIMBLE_TEXTF_OUTGOING
+            } else {
+                SWIMBLE_TEXTF_INCOMING
+            },
+            json!({
+                "actor": actor,
+                "channels": channels,
+                "users": users,
+                "trees": trees,
+                "html": &**html,
+            })
+            .to_string(),
+        ),
+        HostEvent::TransmissionChanged {
+            conn,
+            talking,
+            mode,
+        } => OwnedEvent::new(
+            SWIMBLE_EV_TRANSMISSION,
+            conn.raw(),
+            0,
+            i64::from(*talking),
+            json!({ "mode": transmission_mode_name(*mode), "talking": talking }).to_string(),
+        ),
+        HostEvent::FocusChanged { old, new } => OwnedEvent::new(
+            SWIMBLE_EV_FOCUSED_CONNECTION,
+            new.map_or(-1, |c| c.raw()),
+            0,
+            i64::from(old.map_or(-1, |c| c.raw())),
+            "{}",
+        ),
+        HostEvent::AppState { foreground } => OwnedEvent::new(
+            SWIMBLE_EV_APP_STATE,
+            -1,
+            0,
+            i64::from(*foreground),
+            json!({ "foreground": foreground }).to_string(),
+        ),
+        HostEvent::ServerActionResult {
+            conn,
+            request,
+            status,
+            json,
+            ..
+        } => server_action_result_event(*conn, *request, *status, json),
+        HostEvent::ServerConnected { .. }
+        | HostEvent::ServerSynchronized { .. }
+        | HostEvent::ServerDisconnected { .. }
+        | HostEvent::ChannelEntered { .. }
+        | HostEvent::ChannelExited { .. }
+        | HostEvent::UserAdded { .. }
+        | HostEvent::UserRemoved { .. }
+        | HostEvent::ChannelAdded { .. }
+        | HostEvent::ChannelRemoved { .. }
+        | HostEvent::ChannelRenamed { .. }
+        | HostEvent::UserTalkingStateChanged { .. }
+        | HostEvent::ReceiveData { .. }
+        | HostEvent::KeyEvent { .. } => return None,
+    };
+    Some(ev)
 }
 
 #[cfg(test)]
@@ -675,6 +859,164 @@ mod tests {
         detach(&att);
         assert!(att.instance.is_detached());
         assert!(testing::FAKE_DETACH_CALLS.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn to_swimble_event_payloads() {
+        use crate::plugin_host::connections::{ConnId, HostConnection, SnapChannel, SnapUser};
+        use crate::plugin_host::events::{ChannelField, UserField};
+        use crate::plugin_host::testing::FakeConnection;
+        use serde_json::Value;
+        let m = crate::plugin_host::manager();
+        let fc = FakeConnection::new();
+        fc.update(|s| {
+            s.users = vec![SnapUser {
+                session: 7,
+                name: "Zed".into(),
+                self_mute: true,
+                ..Default::default()
+            }];
+            s.channels = vec![SnapChannel {
+                id: 3,
+                parent: Some(0),
+                name: "Lobby".into(),
+                ..Default::default()
+            }];
+        });
+        let dynconn: Arc<dyn HostConnection> = fc.clone();
+        let c = m.connections.register(&dynconn, 1);
+        let j = |e: &OwnedEvent| serde_json::from_str::<Value>(e.json()).unwrap();
+
+        let e = to_swimble_event(&HostEvent::UserStateChanged {
+            conn: c,
+            user: 7,
+            fields: vec![UserField::SelfMute, UserField::PrioritySpeaker],
+        })
+        .unwrap();
+        assert_eq!(
+            (e.kind, e.connection, e.id, e.value),
+            (SWIMBLE_EV_USER_STATE, c.raw(), 7, 0)
+        );
+        let v = j(&e);
+        assert_eq!(v["changed"], serde_json::json!(["self_mute", "priority"]));
+        assert_eq!(v["user"]["name"], "Zed");
+        assert_eq!(v["user"]["self_mute"], true);
+        let gone = to_swimble_event(&HostEvent::UserStateChanged {
+            conn: c,
+            user: 99,
+            fields: vec![],
+        })
+        .unwrap();
+        assert_eq!(j(&gone)["user"], Value::Null);
+
+        let e = to_swimble_event(&HostEvent::ChannelStateChanged {
+            conn: c,
+            channel: 3,
+            fields: vec![ChannelField::Description, ChannelField::MaxUsers],
+        })
+        .unwrap();
+        assert_eq!((e.kind, e.id), (SWIMBLE_EV_CHANNEL_STATE, 3));
+        let v = j(&e);
+        assert_eq!(
+            v["changed"],
+            serde_json::json!(["description", "max_users"])
+        );
+        assert_eq!(v["channel"]["name"], "Lobby");
+
+        let e = to_swimble_event(&HostEvent::TextMessage {
+            conn: c,
+            actor: Some(7),
+            channels: vec![3],
+            trees: vec![],
+            users: vec![1, 2],
+            html: Arc::from("<b>hi</b>"),
+            outgoing: false,
+        })
+        .unwrap();
+        assert_eq!(
+            (e.kind, e.value),
+            (SWIMBLE_EV_TEXT_MESSAGE, SWIMBLE_TEXTF_INCOMING)
+        );
+        let v = j(&e);
+        assert_eq!(v["actor"], 7);
+        assert_eq!(v["channels"], serde_json::json!([3]));
+        assert_eq!(v["users"], serde_json::json!([1, 2]));
+        assert_eq!(v["trees"], serde_json::json!([]));
+        assert_eq!(v["html"], "<b>hi</b>");
+        let out = HostEvent::TextMessage {
+            conn: c,
+            actor: None,
+            channels: vec![],
+            trees: vec![0],
+            users: vec![],
+            html: Arc::from(""),
+            outgoing: true,
+        };
+        assert_eq!(event_required_caps(&out), SWIMBLE_CAP_CHAT_READ);
+        let e = to_swimble_event(&out).unwrap();
+        assert_eq!(e.value, SWIMBLE_TEXTF_OUTGOING);
+        assert_eq!(j(&e)["actor"], Value::Null);
+
+        let e = to_swimble_event(&HostEvent::TransmissionChanged {
+            conn: c,
+            talking: true,
+            mode: 2,
+        })
+        .unwrap();
+        assert_eq!((e.kind, e.value), (SWIMBLE_EV_TRANSMISSION, 1));
+        assert_eq!(e.json(), r#"{"mode":"push_to_talk","talking":true}"#);
+
+        let e = to_swimble_event(&HostEvent::FocusChanged {
+            old: None,
+            new: Some(ConnId(4)),
+        })
+        .unwrap();
+        assert_eq!(
+            (e.kind, e.connection, e.value),
+            (SWIMBLE_EV_FOCUSED_CONNECTION, 4, -1)
+        );
+        assert_eq!(e.json(), "{}");
+        let e = to_swimble_event(&HostEvent::FocusChanged {
+            old: Some(ConnId(4)),
+            new: None,
+        })
+        .unwrap();
+        assert_eq!((e.connection, e.value), (-1, 4));
+
+        let e = to_swimble_event(&HostEvent::AppState { foreground: false }).unwrap();
+        assert_eq!(
+            (e.kind, e.connection, e.value),
+            (SWIMBLE_EV_APP_STATE, -1, 0)
+        );
+        assert_eq!(e.json(), r#"{"foreground":false}"#);
+
+        let e = to_swimble_event(&HostEvent::ServerActionResult {
+            conn: c,
+            plugin: PluginId(1),
+            request: 5,
+            status: SWIMBLE_DENIED,
+            json: Arc::from(r#"{"error":"denied"}"#),
+        })
+        .unwrap();
+        assert_eq!(
+            (e.kind, e.id, e.value),
+            (SWIMBLE_EV_SERVER_ACTION_RESULT, 5, SWIMBLE_DENIED as i64)
+        );
+
+        for none in [
+            HostEvent::ServerConnected { conn: c },
+            HostEvent::ServerSynchronized { conn: c },
+            HostEvent::ServerDisconnected { conn: c },
+            HostEvent::UserAdded { conn: c, user: 1 },
+            HostEvent::KeyEvent {
+                code: 1,
+                pressed: true,
+            },
+        ] {
+            assert!(to_swimble_event(&none).is_none(), "{none:?}");
+            assert_eq!(event_required_caps(&none), 0);
+        }
+        m.connections.retire(c);
     }
 
     #[test]
