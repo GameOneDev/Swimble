@@ -17,6 +17,8 @@ pub mod crypt_ocb2;
 pub mod dns;
 pub mod framing;
 pub mod ping;
+mod plugin_ffi;
+pub mod plugin_host;
 pub mod plugins;
 pub mod positional;
 pub mod rpc;
