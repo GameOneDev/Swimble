@@ -80,7 +80,7 @@ struct SwimbleApp: App {
     @FocusedValue(\.mumbleStore) private var focusedStore: MumbleStore?
 
     private var activeStore: MumbleStore? {
-        focusedStore ?? MumbleStore.shared
+        focusedStore ?? GlobalPTT.shared.activeStore ?? MumbleStore.shared
     }
 
     private var trayIcon: String {
@@ -214,9 +214,7 @@ struct SwimbleApp: App {
                 }
                 .disabled(!PluginCenter.shared.isAvailable)
 
-                Button("Plugin Settings…") {
-                    PluginInstallFlow.openSettings(store: activeStore)
-                }
+                OpenSettingsButton(title: "Plugin Settings…", store: activeStore, tab: .plugins)
 
                 if PluginCenter.shared.safeMode {
                     Divider()
@@ -227,10 +225,20 @@ struct SwimbleApp: App {
                 if !bindable.isEmpty {
                     Divider()
                     Menu("Use in This Window") {
+                        let windowConn = activeStore?.client?.pluginConnectionId()
                         ForEach(bindable, id: \.key) { info in
-                            Button(info.name) {
-                                PluginCenter.shared.bindToWindow(info.key, store: activeStore)
-                            }
+                            Toggle(info.name, isOn: Binding(
+                                get: { windowConn != nil && info.boundConnection == windowConn },
+                                set: { isOn in
+                                    // Already bound here: nothing to undo (a plugin is always bound somewhere).
+                                    guard isOn else { return }
+                                    PluginCenter.shared.lastError = nil
+                                    PluginCenter.shared.bindToWindow(info.key, store: activeStore)
+                                    if let message = PluginCenter.shared.lastError {
+                                        PluginInstallFlow.presentError(title: "Could not use \(info.name) in this window", message: message)
+                                    }
+                                }
+                            ))
                         }
                     }
                     .disabled(activeStore?.connectionStatus != .connected)
@@ -240,9 +248,7 @@ struct SwimbleApp: App {
                 if !pages.isEmpty {
                     Divider()
                     ForEach(pages, id: \.key) { info in
-                        Button("\(info.name) Settings…") {
-                            PluginInstallFlow.openSettings(store: activeStore, tab: .pluginPage(info.key))
-                        }
+                        OpenSettingsButton(title: "\(info.name) Settings…", store: activeStore, tab: .pluginPage(info.key))
                     }
                 }
 
@@ -269,10 +275,8 @@ struct SwimbleApp: App {
 
                 Divider()
 
-                Button("Settings...") {
-                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                }
-                .keyboardShortcut(",", modifiers: [.command])
+                // ⌘, belongs to the system "Settings…" item in the app menu.
+                OpenSettingsButton(title: "Settings...", store: activeStore)
             }
         }
 
@@ -420,9 +424,7 @@ struct SwimbleApp: App {
 
                     Divider()
 
-                    Button("Settings...") {
-                        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                    }
+                    OpenSettingsButton(title: "Settings...", store: store)
                 }
 
                 Divider()

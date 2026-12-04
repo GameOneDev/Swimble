@@ -536,6 +536,21 @@ public final class PluginCenter {
         }
     }
 
+    /// Capture chips merged per plugin: one HUD chip per plugin (its Stop
+    /// already ends all of that plugin's capture), in first-declared order.
+    public var captureChipGroups: [PluginCaptureChipGroup] {
+        var order: [String] = []
+        var byPlugin: [String: [PluginCaptureChip]] = [:]
+        for chip in captureChips {
+            if byPlugin[chip.pluginKey] == nil { order.append(chip.pluginKey) }
+            byPlugin[chip.pluginKey, default: []].append(chip)
+        }
+        return order.compactMap { key in
+            guard let chips = byPlugin[key], !chips.isEmpty else { return nil }
+            return PluginCaptureChipGroup(chips: chips)
+        }
+    }
+
     /// [Stop] on a plugin-declared sharing chip.
     public func stopCaptureChip(_ chip: PluginCaptureChip) {
         captureChips.removeAll { $0.pluginKey == chip.pluginKey }
@@ -951,6 +966,29 @@ public struct PluginCaptureChip: Identifiable, Hashable, Sendable {
     public let kind: String
     public let label: String?
     public var id: String { "\(pluginKey)#\(chipId)" }
+}
+
+/// All active capture chips of one plugin, shown as a single HUD chip.
+public struct PluginCaptureChipGroup: Identifiable, Hashable, Sendable {
+    public let chips: [PluginCaptureChip]
+    public var id: String { chip.pluginKey }
+
+    /// The chip that sets the icon: video beats audio.
+    public var chip: PluginCaptureChip {
+        chips.first { $0.kind != "audio" } ?? chips[0]
+    }
+
+    /// "Screen, Computer audio" style list for the tooltip.
+    public var summary: String {
+        chips.map { chip in
+            if let label = chip.label, !label.isEmpty { return label }
+            switch chip.kind {
+            case "camera": return "Camera"
+            case "audio": return "Audio"
+            default: return "Screen"
+            }
+        }.joined(separator: ", ")
+    }
 }
 
 public struct PluginAttribution: Identifiable, Sendable {

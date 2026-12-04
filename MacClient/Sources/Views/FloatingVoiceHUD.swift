@@ -232,16 +232,43 @@ public struct FloatingVoiceHUD: View {
                 // indicator for plugins bound to this window.
                 let pluginConn = store.pluginConnection
                 if let pluginConn {
-                    PluginSlotStack(slot: PluginSlotKey.connectionSlot("hud", conn: pluginConn), axis: .horizontal, spacing: 8)
+                    let hudSlot = PluginSlotKey.connectionSlot("hud", conn: pluginConn)
+                    // Full labels when they fit, icons only in a narrow window.
+                    ViewThatFits(in: .horizontal) {
+                        PluginSlotStack(slot: hudSlot, axis: .horizontal, spacing: 8)
+                            .fixedSize(horizontal: true, vertical: false)
+                        PluginSlotStack(slot: hudSlot, axis: .horizontal, spacing: 8)
+                            .labelStyle(.iconOnly)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
-                ForEach(PluginCenter.shared.captureChips) { chip in
-                    PluginCaptureChipView(chip: chip)
-                        .glassEffectID("pluginChip:\(chip.id)", in: glassNamespace)
+                // One chip per plugin, whatever number of streams it declared.
+                ForEach(PluginCenter.shared.captureChipGroups) { group in
+                    PluginCaptureChipView(group: group)
+                        .fixedSize()
+                        .glassEffectID("pluginChip:\(group.id)", in: glassNamespace)
                 }
                 let boundPlugins = PluginBoundIndicator.names(conn: pluginConn)
                 if !boundPlugins.isEmpty {
-                    PluginBoundIndicator(names: boundPlugins)
-                        .glassEffectID("pluginBound", in: glassNamespace)
+                    Menu {
+                        Section("Using this window") {
+                            ForEach(boundPlugins, id: \.self) { name in
+                                Text(name)
+                            }
+                        }
+                        Divider()
+                        Button("Plugin Settings…") {
+                            store.selectedSettingsTab = .plugins
+                            openSettings()
+                        }
+                    } label: {
+                        PluginBoundIndicator(names: boundPlugins)
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .glassEffectID("pluginBound", in: glassNamespace)
                 }
 
                 // 4. Audio Settings Gear Button

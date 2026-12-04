@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import SwiftUI
 import UniformTypeIdentifiers
 
 /// Install entry points: Plugins ▸ Install Plugin…, the Plugins settings tab
@@ -48,9 +49,32 @@ enum PluginInstallFlow {
         return true
     }
 
-    /// Open the Settings window on the Plugins tab (or a plugin's page).
-    static func openSettings(store: MumbleStore?, tab: SettingsTab = .plugins) {
-        store?.selectedSettingsTab = tab
-        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+    /// Modal error for menu commands, which have no view to show `lastError` in.
+    static func presentError(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.runModal()
+    }
+}
+
+/// Opens the SwiftUI Settings scene, optionally on a given tab.
+///
+/// `NSApp.sendAction(Selector(("showSettingsWindow:")))` stopped opening the
+/// `Settings` scene in macOS 14; `openSettings` is the supported way, and it is
+/// only available from a view's environment, hence a view.
+struct OpenSettingsButton: View {
+    let title: String
+    let store: MumbleStore?
+    var tab: SettingsTab? = nil
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Button(title) {
+            if let tab { store?.selectedSettingsTab = tab }
+            NSApp.activate()
+            openSettings()
+        }
     }
 }

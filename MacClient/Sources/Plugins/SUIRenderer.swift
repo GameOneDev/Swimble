@@ -386,6 +386,7 @@ private struct SUIBadgeView: View {
         if env.isGlass {
             content
                 .font(.caption.bold())
+                .fixedSize()
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .glassEffect(.regular.tint(color?.opacity(0.45)), in: .capsule)
@@ -487,6 +488,9 @@ private struct SUIButtonView: View {
                 Button(role: role) { click() } label: {
                     labelContent
                         .font(.caption.bold())
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .contentShape(Capsule())
@@ -809,7 +813,8 @@ struct PluginOverlayUserBadges: View {
 
 /// "‹Plugin›: sharing [Stop]" chip for plugin capture (Liquid Glass, for the HUD).
 struct PluginCaptureChipView: View {
-    let chip: PluginCaptureChip
+    let group: PluginCaptureChipGroup
+    private var chip: PluginCaptureChip { group.chip }
 
     private var symbol: String {
         switch chip.kind {
@@ -826,7 +831,7 @@ struct PluginCaptureChipView: View {
             Text("\(chip.pluginName): sharing")
                 .font(.caption.bold())
                 .lineLimit(1)
-                .help(chip.label.map { "\(chip.pluginName) is sharing: \($0)" } ?? "\(chip.pluginName) is sharing")
+                .help("\(chip.pluginName) is sharing: \(group.summary)")
             Button("Stop") {
                 PluginCenter.shared.stopCaptureChip(chip)
             }
@@ -856,6 +861,7 @@ struct PluginBoundIndicator: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+        .contentShape(.capsule)
         .glassEffect(.regular.interactive(), in: .capsule)
         .help("Plugins using this window: \(names.joined(separator: ", "))")
     }

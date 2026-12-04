@@ -125,14 +125,14 @@ enum PluginNSMenuBuilder {
     private static func menuItem(for item: PluginMenuItem, section: PluginMenuSection, context: [String: PluginJSON]) -> NSMenuItem {
         switch item {
         case .button(let id, let label, let symbol, _, let disabled):
-            let menuItem = NSMenuItem(title: label, action: #selector(PluginNSMenuTarget.perform(_:)), keyEquivalent: "")
+            let menuItem = NSMenuItem(title: label, action: #selector(PluginNSMenuTarget.pluginMenuItemChosen(_:)), keyEquivalent: "")
             menuItem.target = PluginNSMenuTarget.shared
             menuItem.representedObject = PluginMenuActionBox(section: section, node: id, action: SUIEvent.click, value: .null, context: context)
             menuItem.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
             menuItem.isEnabled = !disabled
             return menuItem
         case .toggle(let id, let label, let isOn, let disabled):
-            let menuItem = NSMenuItem(title: label, action: #selector(PluginNSMenuTarget.perform(_:)), keyEquivalent: "")
+            let menuItem = NSMenuItem(title: label, action: #selector(PluginNSMenuTarget.pluginMenuItemChosen(_:)), keyEquivalent: "")
             menuItem.target = PluginNSMenuTarget.shared
             menuItem.representedObject = PluginMenuActionBox(section: section, node: id, action: SUIEvent.change, value: .bool(!isOn), context: context)
             menuItem.state = isOn ? .on : .off
@@ -181,7 +181,7 @@ final class PluginMenuActionBox: NSObject {
 final class PluginNSMenuTarget: NSObject {
     static let shared = PluginNSMenuTarget()
 
-    @objc func perform(_ sender: NSMenuItem) {
+    @objc(pluginMenuItemChosen:) func pluginMenuItemChosen(_ sender: NSMenuItem) {
         guard let box = sender.representedObject as? PluginMenuActionBox else { return }
         PluginMenuProvider.send(section: box.section, node: box.node, action: box.action, value: box.value, context: box.context)
     }

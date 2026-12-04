@@ -109,8 +109,19 @@ public struct ServerSplitView: View {
             // Plugin status chips (`status` slot).
             if !PluginCenter.shared.trees(forSlot: "status").isEmpty {
                 ToolbarItem(placement: .status) {
-                    PluginSlotStack(slot: "status", axis: .horizontal, spacing: 6)
+                    // Status badges are passive in sui/1; clicking the chip
+                    // opens Settings ▸ Plugins so it never looks dead.
+                    Button {
+                        store.selectedSettingsTab = .plugins
+                        openSettings()
+                    } label: {
+                        PluginSlotStack(slot: "status", axis: .horizontal, spacing: 6)
+                            .contentShape(.capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Plugin settings")
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
 
             // Plugin toolbar items (`toolbar:<conn>`).
