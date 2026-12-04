@@ -224,16 +224,20 @@ fn extension_ui_and_chat_services_through_c_abi() {
     }
     let log = lib.log();
     assert!(has(&log, "init attached=1"), "{log:#?}");
-    for svc in [
-        SWIMBLE_SERVICE_UI,
-        SWIMBLE_SERVICE_PROMPTS,
-        SWIMBLE_SERVICE_NOTIFY,
-        SWIMBLE_SERVICE_OVERLAY,
-        SWIMBLE_SERVICE_SHORTCUTS,
-        SWIMBLE_SERVICE_CHAT,
-        SWIMBLE_SERVICE_SERVER_ACTIONS,
+    for (svc, version) in [
+        (SWIMBLE_SERVICE_UI, SWIMBLE_SERVICE_UI_VERSION),
+        (SWIMBLE_SERVICE_PROMPTS, 1),
+        (SWIMBLE_SERVICE_NOTIFY, 1),
+        (SWIMBLE_SERVICE_OVERLAY, 1),
+        (SWIMBLE_SERVICE_SHORTCUTS, 1),
+        (SWIMBLE_SERVICE_CHAT, 1),
+        (SWIMBLE_SERVICE_SERVER_ACTIONS, 1),
     ] {
-        assert!(has(&log, &format!("svc {svc} 0 1")), "{svc}: {log:#?}");
+        // The host reports the version it offers (>= the 1 the plugin asks for).
+        assert!(
+            has(&log, &format!("svc {svc} 0 {version}")),
+            "{svc}: {log:#?}"
+        );
     }
     flush();
     delegate.take();
