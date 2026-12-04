@@ -138,6 +138,13 @@ public final class MacAudioEngine: @unchecked Sendable {
     @ObservationIgnored private var deviceListener: AudioObjectPropertyListenerBlock?
     /// When the split capture unit last started (to spot a restart loop).
     @ObservationIgnored private var splitStartedAt: CFTimeInterval = 0
+    /// Devices as seen once split capture settled. The VPIO unit adds and
+    /// removes its own hidden aggregate devices and can change what macOS
+    /// reports as the default mic while it runs, so changes are measured
+    /// against this snapshot, not against the devices it was started with.
+    @ObservationIgnored private var splitBaseline: (input: AudioDeviceID?, output: AudioDeviceID)?
+    @ObservationIgnored private var splitGeneration = 0
+    @ObservationIgnored private var listenerRestarts: [CFTimeInterval] = []
     /// A short explanation when audio runs in a reduced mode (shown in Settings).
     public var statusNote: String?
     /// Posts user-visible audio problems (wired to the chat log by MumbleStore).
@@ -682,6 +689,7 @@ public final class MacAudioEngine: @unchecked Sendable {
             }
             splitStartedAt = CACurrentMediaTime()
             startDeviceListener()
+            takeSplitBaseline()
         }
         self.isRunning = true
         swimble_audio_active(endpoint.handle, true)
@@ -705,6 +713,8 @@ public final class MacAudioEngine: @unchecked Sendable {
         watchdogGeneration += 1
         captureUnit.stop()
         stopDeviceListener()
+        splitBaseline = nil
+        splitGeneration += 1
         guard isRunning else { swimble_audio_active(endpoint.handle, false); return }
         engine.stop()
         swimble_audio_active(endpoint.handle, false)
@@ -900,13 +910,39 @@ public final class MacAudioEngine: @unchecked Sendable {
         deviceListener = nil
     }
 
+    /// Snapshot the devices once the capture unit has settled.
+    private func takeSplitBaseline() {
+        splitBaseline = nil
+        splitGeneration += 1
+        let generation = splitGeneration
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard let self, self.splitGeneration == generation, self.isRunning, self.currentMode?.splitCapture == true else { return }
+            let outputID = self.engine.outputNode.auAudioUnit.deviceID
+            self.splitBaseline = (self.resolvedCaptureDevice(outputID: outputID), outputID)
+        }
+    }
+
     private func splitCaptureDevicesChanged() {
         guard isRunning, !restarting, currentMode?.splitCapture == true else { return }
         let outputID = engine.outputNode.auAudioUnit.deviceID
-        let inputID = resolvedCaptureDevice(outputID: outputID)
         let alive = Self.deviceIsAlive(captureUnit.inputDevice) && Self.deviceIsAlive(captureUnit.outputDevice)
-        guard !alive || outputID != captureUnit.outputDevice || inputID != captureUnit.inputDevice else { return }
-        audioLog.notice("Audio devices changed (mic \(inputID ?? 0), speaker \(outputID)); restarting echo-cancelled capture")
+        var inputID: AudioDeviceID?
+        if alive {
+            // Still settling: changes now are the unit's own doing.
+            guard let baseline = splitBaseline else { return }
+            inputID = resolvedCaptureDevice(outputID: outputID)
+            guard inputID != baseline.input || outputID != baseline.output else { return }
+        }
+        // Never let device notifications drive a restart loop.
+        let now = CACurrentMediaTime()
+        listenerRestarts = listenerRestarts.filter { now - $0 < 30 } + [now]
+        guard listenerRestarts.count <= 3 else {
+            audioLog.error("Audio devices keep changing; no longer following them until audio restarts")
+            stopDeviceListener()
+            return
+        }
+        audioLog.notice("Audio devices changed (mic \(inputID ?? 0), speaker \(outputID), alive=\(alive)); restarting echo-cancelled capture")
         restartForHardwareChange()
     }
 
