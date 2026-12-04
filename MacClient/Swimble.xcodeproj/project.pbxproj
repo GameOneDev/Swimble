@@ -31,6 +31,7 @@
 		31607922D299153BF65E6C09 /* SettingsState.swift in Sources */ = {isa = PBXBuildFile; fileRef = E997A0E907756CE5B5E4CE8C /* SettingsState.swift */; };
 		33709A77ADA99645D26CB514 /* Swimble.icns in Resources */ = {isa = PBXBuildFile; fileRef = 1B79EB2F7D1D607D69BB4FAD /* Swimble.icns */; };
 		35C6FD2588E94EA1CAAB3783 /* SUIDecodingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35DDD9D58F645F395667E5EC /* SUIDecodingTests.swift */; };
+		3829917626BB6EF636D02132 /* PluginStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A28F4EA9B64C4FCE22002778 /* PluginStageView.swift */; };
 		3A38C1BE84E7F8B45B95322F /* ScreenCaptureKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7B2A016A1D5A794971D9C769 /* ScreenCaptureKit.framework */; };
 		3C1D0E3F827064A7DA8B55BF /* ServerConnectSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE6E22E77DE84EE1F67ED920 /* ServerConnectSheet.swift */; };
 		3C1F693CAB5594574A9CDACD /* IOSurface.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = DD2F0BB98DF8CC6FE1964A02 /* IOSurface.framework */; };
@@ -100,6 +101,7 @@
 		D46BFBD12A889821CEFC377B /* SUIRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DC457CCD4590327C0E1FE26 /* SUIRenderer.swift */; };
 		D6EAF474361525D372CCD7BE /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5972F7CE3D29A5F46E44348B /* CoreVideo.framework */; };
 		D81DC419FA83E5762E0649A9 /* ServerInformationModal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E8170BD8B1AB9190553D093 /* ServerInformationModal.swift */; };
+		D8523B657B635207B843CC09 /* VideoPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A3E756D45AB304B8C0F602B /* VideoPlayerView.swift */; };
 		DCB46A3973CF796CCF1DCDA5 /* AudioSpectrumAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66A754C8FD22CE1139E24E47 /* AudioSpectrumAnalyzer.swift */; };
 		DE181B7F1F566FC9A5015AF8 /* BanListModal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D33FD6E755DD4CACB3900E2 /* BanListModal.swift */; };
 		E3353E6AF351FE9465F07F38 /* CoreAudio.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 95D67961E1365E062F455260 /* CoreAudio.framework */; };
@@ -136,6 +138,7 @@
 		10389079B3AED4788E13A3CD /* MumbleStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MumbleStore.swift; sourceTree = "<group>"; };
 		13607EC114E47A7AA6B12A3A /* KeyEventBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyEventBridge.swift; sourceTree = "<group>"; };
 		19CF7B8FDE01F15294AC4012 /* EditChannelModal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditChannelModal.swift; sourceTree = "<group>"; };
+		1A3E756D45AB304B8C0F602B /* VideoPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoPlayerView.swift; sourceTree = "<group>"; };
 		1B79EB2F7D1D607D69BB4FAD /* Swimble.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = Swimble.icns; sourceTree = "<group>"; };
 		1C56D16D2CF375A7D2DA7304 /* ServerIdentityReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerIdentityReview.swift; sourceTree = "<group>"; };
 		1CE5F6B9E39F18B4350B0637 /* UserInterfaceSettingsTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserInterfaceSettingsTab.swift; sourceTree = "<group>"; };
@@ -193,6 +196,7 @@
 		9C79B0192157D38E58756B39 /* OpenMumbleLinkModal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenMumbleLinkModal.swift; sourceTree = "<group>"; };
 		9D35495333349DC544F5DFB2 /* MediaHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaHandler.swift; sourceTree = "<group>"; };
 		9E16BCEE35061B61400BAD4E /* ChangeCommentModal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangeCommentModal.swift; sourceTree = "<group>"; };
+		A28F4EA9B64C4FCE22002778 /* PluginStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginStageView.swift; sourceTree = "<group>"; };
 		A363AFDF464AFC9D1850DE98 /* SUINodes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SUINodes.swift; sourceTree = "<group>"; };
 		A486915DB41767B0D66C9F44 /* AudioRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRecorder.swift; sourceTree = "<group>"; };
 		A52CA21CD1DADE40D5D22B45 /* TTSModal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TTSModal.swift; sourceTree = "<group>"; };
@@ -443,12 +447,14 @@
 				D56B81D819E07B89BC905A14 /* PluginMenus.swift */,
 				91932130DE46AEA17384FB61 /* PluginSettingsPane.swift */,
 				C7026D9619EA04E45FBC9D58 /* PluginSlotHost.swift */,
+				A28F4EA9B64C4FCE22002778 /* PluginStageView.swift */,
 				AED15B5466EDF1F360616E89 /* PluginTrustSheet.swift */,
 				EB938347E560F04F6D2F9658 /* PluginWindowScene.swift */,
 				B404DC05E09FDE8ECC269E97 /* PromptPresenter.swift */,
 				A363AFDF464AFC9D1850DE98 /* SUINodes.swift */,
 				0DC457CCD4590327C0E1FE26 /* SUIRenderer.swift */,
 				52E6349CDEA3BA706AD9A5D9 /* SwimblePluginBridge.h */,
+				1A3E756D45AB304B8C0F602B /* VideoPlayerView.swift */,
 				74AA202B614D983D82294CC4 /* VideoSurfaceRegistry.swift */,
 				01919440F95CA711C3EDD51B /* VideoSurfaceView.swift */,
 				59A5BC654E84CA7BE04EC1C6 /* Capture */,
@@ -672,6 +678,7 @@
 				B0B0AE54FA1504A0FCAFBF2D /* PluginMenus.swift in Sources */,
 				C2646157AAB733C32275EEFB /* PluginSettingsPane.swift in Sources */,
 				18011065B0B64C7EAEDADBE1 /* PluginSlotHost.swift in Sources */,
+				3829917626BB6EF636D02132 /* PluginStageView.swift in Sources */,
 				B9B9C80D1DE1D50A6ABEF71F /* PluginTrustSheet.swift in Sources */,
 				208AF9E62E2AFD94FBF0F8EC /* PluginWindowScene.swift in Sources */,
 				8AB85CDF0786AD468B649758 /* PromptPresenter.swift in Sources */,
@@ -702,6 +709,7 @@
 				4A016511D57DA9DA2BE776AE /* UserInterfaceSettingsTab.swift in Sources */,
 				C919859158FAAA84E0B8795C /* UserRowView.swift in Sources */,
 				EB35A148DCAB8A39D8A4AA95 /* UserStatsModal.swift in Sources */,
+				D8523B657B635207B843CC09 /* VideoPlayerView.swift in Sources */,
 				BB6EF66BCD6182C103341737 /* VideoSurfaceRegistry.swift in Sources */,
 				A3F221711C4BADE97270999F /* VideoSurfaceView.swift in Sources */,
 				15A5488C85F5CC37D574AFFD /* mumble_core.swift in Sources */,

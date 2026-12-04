@@ -28,6 +28,16 @@ pub const MAX_NODES: usize = 4096;
 pub const MAX_STRING: usize = 64 * 1024;
 /// Maximum number of operations in one patch.
 pub const MAX_PATCH_OPS: usize = 256;
+/// Maximum number of `stats` entries of a `video` node (service v2).
+pub const MAX_VIDEO_STATS: usize = 32;
+/// Maximum byte length of a `video` stats label.
+pub const MAX_STAT_LABEL: usize = 128;
+/// Maximum byte length of a `video` stats value.
+pub const MAX_STAT_VALUE: usize = 1024;
+/// Node types allowed in a `video` node's `menu` (and in nested `menu`s there).
+pub const VIDEO_MENU_TYPES: &[&str] = &["button", "toggle", "picker", "divider", "menu"];
+/// Accepted values of a `badge`'s `style`.
+pub const BADGE_STYLES: &[&str] = &["tinted", "filled"];
 
 // ---------------------------------------------------------------------------
 // Slots
@@ -156,6 +166,13 @@ pub fn is_valid_window_id(id: &str) -> bool {
 pub struct Document {
     pub v: String,
     pub root: Node,
+}
+
+/// One row of a `video` node's debug `stats` overlay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VideoStat {
+    pub label: String,
+    pub value: String,
 }
 
 /// One option of a `picker`.
@@ -348,6 +365,9 @@ pub enum Node {
         color: Option<String>,
         #[serde(default)]
         symbol: Option<String>,
+        /// `"tinted"` (default) or `"filled"` (service v2).
+        #[serde(default)]
+        style: Option<String>,
     },
     Progress {
         #[serde(default)]
@@ -367,6 +387,25 @@ pub enum Node {
         aspect: Option<f64>,
         #[serde(default)]
         fit: Option<String>,
+        // Native player chrome (service v2); all optional.
+        #[serde(default)]
+        controls: bool,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default)]
+        live: bool,
+        #[serde(default)]
+        volume: Option<f64>,
+        #[serde(default)]
+        volume_max: Option<f64>,
+        #[serde(default)]
+        muted: bool,
+        #[serde(default)]
+        stats: Vec<VideoStat>,
+        #[serde(default)]
+        menu: Vec<Node>,
     },
     #[serde(other)]
     Unknown,
@@ -435,6 +474,13 @@ impl Walker {
     }
 
     fn node(&mut self, v: &Value, depth: usize) -> Result<(), UiTreeError> {
+        self.node_in(v, depth, false)
+    }
+
+    /// Validate one node. `in_video_menu`: the node sits (directly or
+    /// nested) in a `video` node's `menu`, where only [`VIDEO_MENU_TYPES`]
+    /// are allowed.
+    fn node_in(&mut self, v: &Value, depth: usize, in_video_menu: bool) -> Result<(), UiTreeError> {
         if depth > MAX_DEPTH {
             return Err(UiTreeError::TooLarge(format!("depth exceeds {MAX_DEPTH}")));
         }
@@ -452,6 +498,9 @@ impl Walker {
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("node without string \"type\""))?;
         check_strings(obj)?;
+        if in_video_menu && !VIDEO_MENU_TYPES.contains(&ty) {
+            return Err(invalid(format!("{ty} is not allowed in a video menu")));
+        }
 
         match obj.get("id") {
             None | Some(Value::Null) => {
@@ -485,7 +534,17 @@ impl Walker {
                 .ok_or_else(|| invalid(format!("{ty} needs finite number \"{k}\"")))
         };
         match ty {
-            "label" | "markdown" | "badge" => need_str("text")?,
+            "label" | "markdown" => need_str("text")?,
+            "badge" => {
+                need_str("text")?;
+                match obj.get("style") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(st)) if BADGE_STYLES.contains(&st.as_str()) => {}
+                    Some(_) => {
+                        return Err(invalid("badge \"style\" must be \"tinted\" or \"filled\""))
+                    }
+                }
+            }
             "image" => need_str("symbol")?,
             "toggle" | "button" | "stepper" | "menu" => need_str("label")?,
             "link" => {
@@ -514,6 +573,7 @@ impl Walker {
                 obj.get("surface_id")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| invalid("video needs integer \"surface_id\""))?;
+                self.video_player(obj, depth)?;
             }
             _ => {}
         }
@@ -525,10 +585,87 @@ impl Walker {
 
         match obj.get("children") {
             None | Some(Value::Null) => Ok(()),
-            Some(Value::Array(children)) => {
-                children.iter().try_for_each(|c| self.node(c, depth + 1))
-            }
+            Some(Value::Array(children)) => children
+                .iter()
+                .try_for_each(|c| self.node_in(c, depth + 1, in_video_menu)),
             Some(_) => Err(invalid("\"children\" must be an array")),
+        }
+    }
+
+    /// The native player fields of a `video` node (service v2).
+    fn video_player(&mut self, obj: &Map<String, Value>, depth: usize) -> Result<(), UiTreeError> {
+        let opt_bool = |k: &str| -> Result<bool, UiTreeError> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err(invalid(format!("video \"{k}\" must be a bool"))),
+            }
+        };
+        let opt_num = |k: &str| -> Result<Option<f64>, UiTreeError> {
+            match obj.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(Some)
+                    .ok_or_else(|| invalid(format!("video \"{k}\" must be a finite number"))),
+            }
+        };
+        let controls = opt_bool("controls")?;
+        opt_bool("live")?;
+        opt_bool("muted")?;
+        for k in ["title", "subtitle"] {
+            match obj.get(k) {
+                None | Some(Value::Null) | Some(Value::String(_)) => {}
+                Some(_) => return Err(invalid(format!("video \"{k}\" must be a string"))),
+            }
+        }
+        let volume = opt_num("volume")?;
+        if let Some(max) = opt_num("volume_max")? {
+            if max <= 0.0 {
+                return Err(invalid("video \"volume_max\" must be positive"));
+            }
+        }
+        if let Some(v) = volume {
+            if v < 0.0 {
+                return Err(invalid("video \"volume\" must not be negative"));
+            }
+            if controls && obj.get("id").and_then(Value::as_str).is_none() {
+                return Err(invalid(
+                    "video with controls and \"volume\" needs an \"id\"",
+                ));
+            }
+        }
+        match obj.get("stats") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(stats)) => {
+                if stats.len() > MAX_VIDEO_STATS {
+                    return Err(UiTreeError::TooLarge(format!(
+                        "more than {MAX_VIDEO_STATS} video stats"
+                    )));
+                }
+                for st in stats {
+                    let (Some(label), Some(value)) = (
+                        st.get("label").and_then(Value::as_str),
+                        st.get("value").and_then(Value::as_str),
+                    ) else {
+                        return Err(invalid(
+                            "video stats entry needs string \"label\" and \"value\"",
+                        ));
+                    };
+                    if label.len() > MAX_STAT_LABEL || value.len() > MAX_STAT_VALUE {
+                        return Err(UiTreeError::TooLarge("video stats entry too long".into()));
+                    }
+                }
+            }
+            Some(_) => return Err(invalid("video \"stats\" must be an array")),
+        }
+        match obj.get("menu") {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::Array(items)) => items
+                .iter()
+                .try_for_each(|c| self.node_in(c, depth + 1, true)),
+            Some(_) => Err(invalid("video \"menu\" must be an array")),
         }
     }
 }
@@ -646,24 +783,39 @@ fn find_mut<'a>(node: &'a mut Value, id: &str) -> Option<&'a mut Value> {
     if node.get("id").and_then(Value::as_str) == Some(id) {
         return Some(node);
     }
-    node.get_mut("children")?
-        .as_array_mut()?
-        .iter_mut()
+    let obj = node.as_object_mut()?;
+    // `children`, plus the items of a `video` node's `menu`.
+    obj.iter_mut()
+        .filter(|(k, _)| k.as_str() == "children" || k.as_str() == "menu")
+        .filter_map(|(_, v)| v.as_array_mut())
+        .flat_map(|a| a.iter_mut())
         .find_map(|c| find_mut(c, id))
 }
 
 fn remove_by_id(node: &mut Value, id: &str) -> bool {
-    let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) else {
+    let Some(obj) = node.as_object_mut() else {
         return false;
     };
-    if let Some(i) = children
-        .iter()
-        .position(|c| c.get("id").and_then(Value::as_str) == Some(id))
+    // `children`, plus the items of a `video` node's `menu`.
+    for (_, v) in obj
+        .iter_mut()
+        .filter(|(k, _)| k.as_str() == "children" || k.as_str() == "menu")
     {
-        children.remove(i);
-        return true;
+        let Some(list) = v.as_array_mut() else {
+            continue;
+        };
+        if let Some(i) = list
+            .iter()
+            .position(|c| c.get("id").and_then(Value::as_str) == Some(id))
+        {
+            list.remove(i);
+            return true;
+        }
+        if list.iter_mut().any(|c| remove_by_id(c, id)) {
+            return true;
+        }
     }
-    children.iter_mut().any(|c| remove_by_id(c, id))
+    false
 }
 
 /// Apply validated `ops` to a stored document (as returned by
@@ -880,5 +1032,168 @@ mod tests {
         let d2 = validate_document(&doc(json!({"type":"vstack","id":"root","children":[{"type":"button","id":"b","label":"x"}]}))).unwrap();
         let ops = validate_patch(&json!({"v":"sui/1","ops":[{"op":"insert","parent":"root","node":{"type":"button","id":"b","label":"y"}}]}).to_string()).unwrap();
         assert!(apply_patch(&d2, &ops).is_err());
+    }
+
+    fn player(extra: Value) -> Value {
+        let mut v = json!({"type":"video","id":"tile.1.video","surface_id":3,"controls":true});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn video_player_fields_parse() {
+        let j = doc(player(json!({
+            "title":"Alice","subtitle":"1080p","live":true,
+            "volume":1.2,"volume_max":2,"muted":false,
+            "stats":[{"label":"Resolution","value":"1920x1080"},{"label":"FPS","value":"60"}],
+            "menu":[
+                {"type":"button","id":"tile.1.stop","label":"Stop watching","role":"destructive"},
+                {"type":"divider"},
+                {"type":"toggle","id":"m.t","label":"Hi-res","value":true},
+                {"type":"picker","id":"m.p","options":[{"value":1,"label":"One"}]},
+                {"type":"menu","label":"More","children":[{"type":"button","id":"m.b","label":"X"}]}
+            ]
+        })));
+        let d = parse_document(&j).unwrap();
+        let Node::Video {
+            controls,
+            title,
+            live,
+            volume,
+            volume_max,
+            stats,
+            menu,
+            ..
+        } = d.root
+        else {
+            panic!()
+        };
+        assert!(controls && live);
+        assert_eq!(title.as_deref(), Some("Alice"));
+        assert_eq!((volume, volume_max), (Some(1.2), Some(2.0)));
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[1].value, "60");
+        assert_eq!(menu.len(), 5);
+        // A plain video stays valid and defaults to no chrome.
+        let d = parse_document(&doc(json!({"type":"video","surface_id":1}))).unwrap();
+        assert!(matches!(d.root, Node::Video { controls: false, ref menu, .. } if menu.is_empty()));
+    }
+
+    #[test]
+    fn video_player_fields_are_validated() {
+        let bad = [
+            player(json!({"controls":"yes"})),
+            player(json!({"live":1})),
+            player(json!({"muted":"no"})),
+            player(json!({"title":5})),
+            player(json!({"subtitle":[]})),
+            player(json!({"volume":"loud"})),
+            player(json!({"volume":-1})),
+            player(json!({"volume_max":0})),
+            player(json!({"stats":{}})),
+            player(json!({"stats":[{"label":"a"}]})),
+            player(json!({"stats":[{"label":"a","value":1}]})),
+            player(json!({"menu":{}})),
+            player(json!({"menu":[{"type":"label","text":"no"}]})),
+            player(json!({"menu":[{"type":"slider","id":"s","min":0,"max":1,"value":0}]})),
+            player(json!({"menu":[{"type":"button","label":"no id"}]})),
+            player(
+                json!({"menu":[{"type":"menu","label":"M","children":[{"type":"badge","text":"x"}]}]}),
+            ),
+            player(json!({"menu":[{"type":"button","id":"tile.1.video","label":"dup"}]})),
+            json!({"type":"video","surface_id":3,"controls":true,"volume":1}),
+        ];
+        for c in bad {
+            assert!(
+                matches!(
+                    validate_document(&doc(c.clone())),
+                    Err(UiTreeError::Invalid(_))
+                ),
+                "{c}"
+            );
+        }
+        // Volume without controls (or controls without volume) needs no id.
+        validate_document(&doc(json!({"type":"video","surface_id":3,"volume":1}))).unwrap();
+        validate_document(&doc(json!({"type":"video","surface_id":3,"controls":true}))).unwrap();
+    }
+
+    #[test]
+    fn video_player_caps() {
+        let stats: Vec<Value> = (0..=MAX_VIDEO_STATS)
+            .map(|i| json!({"label":format!("l{i}"),"value":"v"}))
+            .collect();
+        let e = validate_document(&doc(player(json!({ "stats": stats })))).unwrap_err();
+        assert!(matches!(e, UiTreeError::TooLarge(_)));
+        let long = "x".repeat(MAX_STAT_VALUE + 1);
+        let e = validate_document(&doc(player(json!({"stats":[{"label":"a","value":long}]}))))
+            .unwrap_err();
+        assert!(matches!(e, UiTreeError::TooLarge(_)));
+        // Menu items count toward the node cap.
+        let items: Vec<Value> = (0..MAX_NODES).map(|_| json!({"type":"divider"})).collect();
+        let e = validate_document(&doc(player(json!({ "menu": items })))).unwrap_err();
+        assert!(matches!(e, UiTreeError::TooLarge(_)));
+        // ...and toward the depth cap.
+        let mut m = json!({"type":"divider"});
+        for _ in 0..MAX_DEPTH {
+            m = json!({"type":"menu","label":"m","children":[m]});
+        }
+        let e = validate_document(&doc(player(json!({ "menu": [m] })))).unwrap_err();
+        assert!(matches!(e, UiTreeError::TooLarge(_)));
+    }
+
+    #[test]
+    fn video_menu_items_are_patchable() {
+        let d = validate_document(&doc(json!({"type":"vstack","id":"root","children":[
+            player(json!({"menu":[{"type":"button","id":"stop","label":"Stop"}]}))
+        ]})))
+        .unwrap();
+        let ops = validate_patch(
+            &json!({"v":"sui/1","ops":[{"op":"update","id":"stop","props":{"label":"End"}}]})
+                .to_string(),
+        )
+        .unwrap();
+        let next = apply_patch(&d, &ops).unwrap();
+        assert_eq!(next["root"]["children"][0]["menu"][0]["label"], "End");
+        let ops =
+            validate_patch(&json!({"v":"sui/1","ops":[{"op":"remove","id":"stop"}]}).to_string())
+                .unwrap();
+        let next = apply_patch(&d, &ops).unwrap();
+        assert!(next["root"]["children"][0]["menu"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        // Re-validation applies the menu subset rule to patched items.
+        let ops = validate_patch(
+            &json!({"v":"sui/1","ops":[{"op":"replace","id":"stop","node":{"type":"label","text":"x"}}]})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(apply_patch(&d, &ops).is_err());
+    }
+
+    #[test]
+    fn badge_style_and_clickable_id() {
+        let d = parse_document(&doc(json!({"type":"hstack","children":[
+            {"type":"badge","id":"live.7","text":"LIVE","color":"red","style":"filled","symbol":"display"},
+            {"type":"badge","text":"x","style":"tinted"},
+            {"type":"image","id":"img.7","symbol":"video.fill"}
+        ]})))
+        .unwrap();
+        let Node::Hstack { children, .. } = d.root else {
+            panic!()
+        };
+        assert!(matches!(
+            &children[0],
+            Node::Badge { id: Some(id), style: Some(st), .. } if id == "live.7" && st == "filled"
+        ));
+        for bad in [json!("glow"), json!(1), json!("")] {
+            let j = doc(json!({"type":"badge","text":"x","style":bad}));
+            assert!(matches!(
+                validate_document(&j),
+                Err(UiTreeError::Invalid(_))
+            ));
+        }
     }
 }

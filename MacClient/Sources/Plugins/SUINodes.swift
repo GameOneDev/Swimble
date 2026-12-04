@@ -44,6 +44,17 @@ public struct SUIOption: Hashable, Sendable, Identifiable {
     public var id: PluginJSON { value }
 }
 
+/// One `{label, value}` row of a player's `stats` overlay.
+public struct SUIStat: Hashable, Sendable {
+    public let label: String
+    public let value: String
+
+    public init(label: String, value: String) {
+        self.label = label
+        self.value = value
+    }
+}
+
 /// A parsed `sui/1` node.
 public struct SUINode: Identifiable, Hashable, Sendable {
     /// The raw `type` (kept for unknown types).
@@ -115,6 +126,49 @@ public struct SUINode: Identifiable, Hashable, Sendable {
               width > 0, height > 0 else { return nil }
         return width / height
     }
+
+    // MARK: Video player (swimble.ui v2)
+
+    /// `video.controls`: the host draws native player chrome over the video.
+    public var showsPlayerControls: Bool { kind == .video && (bool("controls") ?? false) }
+
+    /// `video.volume_max` (positive), default 1.
+    public var volumeMax: Double {
+        guard let value = number("volume_max"), value > 0 else { return 1 }
+        return value
+    }
+
+    /// Most `video.stats` rows shown.
+    public static let maxStats = 32
+
+    /// `video.stats`: `{"label","value"}` rows (entries without string label
+    /// and value are skipped; at most `maxStats`).
+    public var stats: [SUIStat] {
+        let entries = props["stats"]?.arrayValue ?? []
+        var result: [SUIStat] = []
+        for entry in entries {
+            guard result.count < Self.maxStats else { break }
+            guard let object = entry.objectValue,
+                  let label = object["label"]?.stringValue,
+                  let value = object["value"]?.stringValue else { continue }
+            result.append(SUIStat(label: label, value: value))
+        }
+        return result
+    }
+
+    /// `video.menu`: nodes of the player's gear pull-down, with stable paths
+    /// (`<path>.menu.<index>`) so nodes without `id` keep their identity.
+    public var menuNodes: [SUINode] {
+        let entries = props["menu"]?.arrayValue ?? []
+        var result: [SUINode] = []
+        for (index, entry) in entries.enumerated() {
+            if let node = SUINode.decode(entry, path: "\(path).menu.\(index)", depth: 2) { result.append(node) }
+        }
+        return result
+    }
+
+    /// `badge.style == "filled"`: solid color background, white text.
+    public var isFilledBadge: Bool { string("style") == "filled" }
 
     /// Slider/stepper bounds as a valid closed range (`max <= min` is widened by 1).
     public var numericRange: ClosedRange<Double> {
@@ -204,6 +258,11 @@ public enum SUIEvent {
     public static let click = "click"
     public static let change = "change"
     public static let submit = "submit"
+    /// Player volume slider released (`value`: number) and mute button (`value`: bool).
+    public static let volume = "volume"
+    public static let mute = "mute"
+    /// The user closed a plugin window (slot `window:<id>`, node `window`).
+    public static let close = "close"
 
     public static func json(slot: String, node: String, action: String, value: PluginJSON = .null, context: [String: PluginJSON] = [:]) -> String {
         let payload: [String: Any] = [

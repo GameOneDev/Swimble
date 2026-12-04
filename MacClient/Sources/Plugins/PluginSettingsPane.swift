@@ -147,7 +147,9 @@ private struct PluginRowCard: View {
                 }
             }
 
-            DisclosureGroup("Details", isExpanded: $showDetails) {
+            detailsToggle
+
+            if showDetails {
                 VStack(alignment: .leading, spacing: 12) {
                     details
                     Divider()
@@ -175,6 +177,7 @@ private struct PluginRowCard: View {
                     }
                 }
                 .padding(.top, 8)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .alert("Remove \(info.name)?", isPresented: $confirmRemove) {
@@ -184,6 +187,30 @@ private struct PluginRowCard: View {
             Text(info.foundInMumble ? "Swimble forgets this plugin. The file in Mumble's folder is not touched." :
                     "The plugin is shut down and its installed files are deleted. It stays in memory until Swimble quits.")
         }
+    }
+
+    /// The "Details" disclosure. A macOS `DisclosureGroup` outside a `List`
+    /// only reacts to its small triangle (the "Details" label is not a hit
+    /// target), so the whole row is one plain button with a rotating chevron.
+    private var detailsToggle: some View {
+        Button {
+            withAnimation(.snappy(duration: 0.2)) { showDetails.toggle() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(showDetails ? 90 : 0))
+                Text("Details")
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Details")
+        .accessibilityValue(showDetails ? "Expanded" : "Collapsed")
+        .accessibilityHint("Shows the plugin's path, switches, capabilities and shortcuts.")
     }
 
     private var loadNowButton: some View {

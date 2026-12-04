@@ -265,7 +265,7 @@ Plugin callbacks:
 - **Majors must match.** A major bump is a breaking change, and the host will not call `attach` for a mismatching major.
 - **Minors only append fields.** Every table, event and sink struct starts with `uint32_t struct_size`. Before touching a field added after the minor you compiled against, probe it with **`SWIMBLE_HAS(tbl, field)`**. It is true when `struct_size` covers the field; a NULL `tbl` gives false. Function pointers that are present may still be NULL if the host does not implement them.
 - `SwimbleStr` and `SwimbleBuf` are frozen by-value types without `struct_size`. They never change.
-- **Each service is versioned on its own.** All are version 1 in v1.0 (`SWIMBLE_SERVICE_*_VERSION`). A service that is missing or too old only loses that feature.
+- **Each service is versioned on its own** (`SWIMBLE_SERVICE_*_VERSION`). All are version 1 in v1.0, except `swimble.ui`, which is now version 2 (additive: see [`swimble.ui`](#swimbleui-swimbleuiv1)). A service that is missing or too old only loses that feature. `get_service` reports the version actually offered in `*version`; ask for the lowest version you can work with and enable newer features only when the reported version is high enough.
 - `SWIMBLE_CAP_*`, `SWIMBLE_EV_*` and status values are frozen for v1: new ones may be added, and existing ones never change meaning.
 - `SWIMBLE_EXT_ABI_VERSION` packs the major into the high 16 bits and the minor into the low 16 bits. Read them with `SWIMBLE_ABI_MAJOR_OF` / `SWIMBLE_ABI_MINOR_OF`.
 
@@ -368,8 +368,19 @@ Needs `ui`. The `overlay` slot additionally needs `overlay`.
 | `set_tree(slot, json)` | Replace the slot's tree with a `{"v":"sui/1","root":{...}}` document. |
 | `patch_tree(slot, patch)` | Apply `{"v":"sui/1","ops":[...]}`. All or nothing. `NOT_FOUND` if the slot has no tree. |
 | `clear_tree(slot)` | Remove the tree. A missing slot is `OK`, and so is a connection that is already gone, so you can clean up. |
-| `open_window(id, options)` | Open or raise the window whose tree lives in `window:<id>`. The tree must exist (`NOT_FOUND`). Options: `{"title","width","height","resizable","floating"}`. |
-| `close_window(id)` | Close it. The tree is kept. |
+| `open_window(id, options)` | Open or raise the window whose tree lives in `window:<id>`. The tree must exist (`NOT_FOUND`). Options: `{"title","width","height","resizable","floating","presentation"}`; unknown keys are ignored, a known key with a wrong type or value is `INVALID_ARG`. |
+| `close_window(id)` | Close it, in whichever presentation it is shown. The tree is kept. |
+
+**Version 2** keeps the `SwimbleUiV1` vtable unchanged and adds, still within `sui/1` (older hosts ignore the new fields, so check the version `get_service` reports before relying on them):
+
+- **`"presentation"` for `open_window`:** `"window"` (default) opens a separate window, as in version 1. `"stage"` opens a *dockable* presentation the user controls:
+  - **Docked** (default): in the stage area above the chat of the server window your plugin is bound to (else the focused server window), with a slim header (title, Picture in Picture, Pop Out, Close) and a height the user can drag.
+  - **Picture in Picture:** a small floating panel inside that server window that snaps to a corner, with Expand, Pop Out and Close on hover.
+  - **Window:** a separate window with a "Dock in Main Window" toolbar button.
+
+  Swimble remembers the user's last mode per window id and reuses it the next time you open that window. Only one presentation is shown at a time. When the user closes a plugin window in any mode (or a plain window), a version 2 host sends a UI event with slot `window:<id>`, node `window`, action `close`; switching modes sends nothing.
+- **Native video player:** a `video` node with `"controls": true` gets player chrome drawn by Swimble (title, LIVE pill, volume, a settings menu, a debug-info overlay, fullscreen). See [`sui-1.md`](rust-core/include/sui-1.md#native-player-controls-swimbleui-v2).
+- **Badges:** `"style": "filled"` (a solid capsule; `"color": "red"` makes a live pill), and badges or images with an `"id"` in `user_decoration` / `channel_decoration` are clickable (`click` events with the decoration's context).
 
 - **Limits:**
   - 256 KiB of JSON, depth 32, 4096 nodes, 64 KiB per string, 256 ops per patch; beyond any of these: `TOO_LARGE`;
@@ -570,10 +581,10 @@ UI is declarative JSON that Swimble renders with native SwiftUI (Liquid Glass) c
   - `label` (`text`, `style?`, `symbol?`, `color?`)
   - `markdown`
   - `image` (an SF Symbol)
-  - `badge`
+  - `badge` (`style?`: `tinted` or `filled`, v2)
   - `progress`
   - `link` (`http`, `https` or `mailto` only)
-  - `video` (`surface_id`)
+  - `video` (`surface_id`; with `"controls": true` a native player, v2)
 - **Controls** report `action`/`value` in `SWIMBLE_EV_UI`:
 
   | Control | `action` |
@@ -599,7 +610,7 @@ UI is declarative JSON that Swimble renders with native SwiftUI (Liquid Glass) c
 | `user_menu` / `channel_menu` | User and channel context menus. Events carry `context.conn` plus `context.session` or `context.channel`. |
 | `app_menu` | The Plugins menu. |
 | `menubar` | The MenuBarExtra. |
-| `channel_decoration` / `user_decoration` | Badges and icons in the channel tree. Root children carry `"for"` (channel id or session) and `"conn"`. |
+| `channel_decoration` / `user_decoration` | Badges and icons in the channel tree. Root children carry `"for"` (channel id or session) and `"conn"`. With `swimble.ui` v2, a `badge` or `image` that has an `"id"` is clickable and sends `click` with `context.conn` plus `context.session` or `context.channel`. |
 | `status` | Window status chips. |
 | `overlay` | The floating speaker overlay; usually set through `swimble.overlay`. |
 

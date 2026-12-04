@@ -18,8 +18,11 @@
 //!   plugin (`SWIMBLE_BUSY`).
 //! * `open_window`/`close_window` → delegate `open_window`/`close_window`.
 //!   `open_window` needs a stored `window:<id>` tree (`SWIMBLE_NOT_FOUND`);
-//!   options (`{"title","width","height","resizable","floating"}`, empty =
-//!   `{}`) are type-checked and forwarded normalized.
+//!   options (`{"title","width","height","resizable","floating",
+//!   "presentation"}`, empty = `{}`) are type-checked and forwarded
+//!   normalized; unknown keys are dropped. `"presentation"` (service
+//!   version 2) must be `"window"` (default) or `"stage"` (dockable in the
+//!   bound server window, PiP, or popped out — the host decides the mode).
 //! * Delegate calls are **posted to plugin-main** while the store lock is
 //!   held (posting only enqueues), so Swift always sees updates in exactly the
 //!   order they were stored, and no host lock is held while Swift runs.
@@ -413,6 +416,9 @@ unsafe extern "C" fn ui_clear_tree(host: HostPtr, slot: SwimbleStr) -> i32 {
     })
 }
 
+/// Accepted values of the `open_window` option `"presentation"` (v2).
+pub const WINDOW_PRESENTATIONS: &[&str] = &["window", "stage"];
+
 /// Normalize `open_window` options.
 fn window_options(json: &str) -> Result<Value, i32> {
     if json.trim().is_empty() {
@@ -439,6 +445,13 @@ fn window_options(json: &str) -> Result<Value, i32> {
         if obj.contains_key(k) && !obj[k].is_null() {
             out.insert(k.into(), Value::Bool(support::opt_bool(&obj, k, false)?));
         }
+    }
+    // Service version 2: `"presentation": "window" | "stage"`.
+    if let Some(p) = support::opt_string(&obj, "presentation", 256)? {
+        if !WINDOW_PRESENTATIONS.contains(&p.as_str()) {
+            return Err(SWIMBLE_INVALID_ARG);
+        }
+        out.insert("presentation".into(), Value::String(p));
     }
     Ok(Value::Object(out))
 }
@@ -667,6 +680,26 @@ mod tests {
             Err(SWIMBLE_INVALID_ARG)
         );
         assert_eq!(window_options(r#"{"title":5}"#), Err(SWIMBLE_INVALID_ARG));
+        assert_eq!(
+            window_options(r#"{"presentation":"stage","width":640}"#).unwrap(),
+            serde_json::json!({"presentation":"stage","width":640})
+        );
+        assert_eq!(
+            window_options(r#"{"presentation":"window"}"#).unwrap(),
+            serde_json::json!({"presentation":"window"})
+        );
+        assert_eq!(
+            window_options(r#"{"presentation":null}"#).unwrap(),
+            serde_json::json!({})
+        );
+        for bad in [
+            r#"{"presentation":"pip"}"#,
+            r#"{"presentation":""}"#,
+            r#"{"presentation":1}"#,
+            r#"{"presentation":"STAGE"}"#,
+        ] {
+            assert_eq!(window_options(bad), Err(SWIMBLE_INVALID_ARG), "{bad}");
+        }
     }
 
     #[test]

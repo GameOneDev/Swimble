@@ -143,6 +143,88 @@ final class SUIDecodingTests: XCTestCase {
         XCTAssertNil(tiles[3].surfaceId, "surface_id must be an integer")
     }
 
+    func testVideoPlayerFields() throws {
+        let json = #"""
+        {"v":"sui/1","root":{"type":"vstack","children":[
+          {"type":"video","id":"tile.1.video","surface_id":5,"controls":true,"title":"Alice","subtitle":"Connecting","live":true,
+           "volume":1.25,"volume_max":2,"muted":true,
+           "stats":[{"label":"Resolution","value":"1920x1080"},{"label":"FPS","value":"30"},{"label":"bad","value":3},{"value":"no label"}],
+           "menu":[{"type":"button","id":"tile.1.stop","label":"Stop watching","role":"destructive"},{"type":"divider"},
+                   {"type":"picker","id":"q","label":"Quality","options":[{"value":"hd","label":"HD"}],"value":"hd"},
+                   {"type":"menu","label":"More","children":[{"type":"toggle","id":"t","label":"T","value":false}]}]},
+          {"type":"video","surface_id":6},
+          {"type":"video","surface_id":7,"controls":true,"volume_max":0}
+        ]}}
+        """#
+        let tiles = try XCTUnwrap(SUIDocument.parse(json)).root.children
+        let player = tiles[0]
+        XCTAssertTrue(player.showsPlayerControls)
+        XCTAssertEqual(player.nodeId, "tile.1.video")
+        XCTAssertEqual(player.surfaceId, 5)
+        XCTAssertEqual(player.string("title"), "Alice")
+        XCTAssertEqual(player.string("subtitle"), "Connecting")
+        XCTAssertEqual(player.bool("live"), true)
+        XCTAssertEqual(player.number("volume"), 1.25)
+        XCTAssertEqual(player.volumeMax, 2)
+        XCTAssertEqual(player.bool("muted"), true)
+        XCTAssertEqual(player.stats, [SUIStat(label: "Resolution", value: "1920x1080"), SUIStat(label: "FPS", value: "30")],
+                       "entries without string label and value are skipped")
+
+        let menu = player.menuNodes
+        XCTAssertEqual(menu.map(\.kind), [.button, .divider, .picker, .menu])
+        XCTAssertEqual(menu[0].nodeId, "tile.1.stop")
+        XCTAssertEqual(menu[1].path, "0.0.menu.1", "menu nodes get stable paths under their video node")
+        XCTAssertEqual(menu[2].options.map(\.label), ["HD"])
+        XCTAssertEqual(menu[3].children.first?.nodeId, "t")
+        XCTAssertEqual(PluginMenuItem.items(from: menu[0]),
+                       [.button(id: "tile.1.stop", label: "Stop watching", symbol: nil, destructive: true, disabled: false)])
+        XCTAssertEqual(player.menuNodes, menu, "decoding is deterministic")
+
+        XCTAssertFalse(tiles[1].showsPlayerControls, "controls default to false")
+        XCTAssertTrue(tiles[1].stats.isEmpty)
+        XCTAssertTrue(tiles[1].menuNodes.isEmpty)
+        XCTAssertEqual(tiles[1].volumeMax, 1)
+        XCTAssertEqual(tiles[2].volumeMax, 1, "a non-positive volume_max falls back to 1")
+        XCTAssertFalse(SUINode(type: "image", props: ["controls": .bool(true)]).showsPlayerControls)
+    }
+
+    func testVideoStatsAreCapped() {
+        let rows = (0..<40).map { PluginJSON.object(["label": .string("k\($0)"), "value": .string("\($0)")]) }
+        let node = SUINode(type: "video", props: ["stats": .array(rows)])
+        XCTAssertEqual(node.stats.count, SUINode.maxStats)
+        XCTAssertEqual(node.stats.last, SUIStat(label: "k31", value: "31"))
+    }
+
+    func testBadgeStyleAndClickableDecorations() throws {
+        let json = #"{"v":"sui/1","root":{"type":"vstack","children":[{"type":"badge","id":"live.7","for":7,"conn":1,"text":"LIVE","symbol":"rectangle.inset.filled","color":"red","style":"filled"},{"type":"badge","for":8,"text":"x"}]}}"#
+        let document = try XCTUnwrap(SUIDocument.parse(json))
+        let live = try XCTUnwrap(SUIDecorations.nodes(in: document, conn: 1, target: 7).first)
+        XCTAssertEqual(live.nodeId, "live.7")
+        XCTAssertTrue(live.isFilledBadge)
+        XCTAssertEqual(live.string("color"), "red")
+        let plain = try XCTUnwrap(SUIDecorations.nodes(in: document, conn: 1, target: 8).first)
+        XCTAssertFalse(plain.isFilledBadge, "tinted is the default style")
+        XCTAssertNil(plain.nodeId)
+
+        func env(_ slot: String) -> SUIEnvironment {
+            SUIEnvironment(pluginKey: "p", slot: slot, context: [:], appearance: .compact, state: SUIControlState(), inList: false)
+        }
+        XCTAssertTrue(env("user_decoration").isDecorationSlot)
+        XCTAssertTrue(env("channel_decoration").isDecorationSlot)
+        XCTAssertFalse(env("status").isDecorationSlot)
+        XCTAssertFalse(env("overlay").isDecorationSlot)
+    }
+
+    func testPlayerEventJSON() throws {
+        let context = SUIEvent.context(conn: 2)
+        let volume = try decodeEvent(SUIEvent.json(slot: "window:viewer", node: "tile.1.video", action: SUIEvent.volume, value: .number(1.5), context: context))
+        XCTAssertEqual(volume["action"] as? String, "volume")
+        XCTAssertEqual(volume["value"] as? Double, 1.5)
+        let mute = try decodeEvent(SUIEvent.json(slot: "window:viewer", node: "tile.1.video", action: SUIEvent.mute, value: .bool(true), context: context))
+        XCTAssertEqual(mute["action"] as? String, "mute")
+        XCTAssertEqual(mute["value"] as? Bool, true)
+    }
+
     func testNumericRangeIsAlwaysValid() {
         let inverted = SUINode(type: "slider", nodeId: "s", props: ["min": .number(5), "max": .number(1), "value": .number(3)])
         XCTAssertEqual(inverted.numericRange, 5...6)

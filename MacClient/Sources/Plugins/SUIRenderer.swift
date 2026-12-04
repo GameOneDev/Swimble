@@ -109,6 +109,13 @@ struct SUIEnvironment: Sendable {
     var isGlass: Bool { appearance == .glass }
     var isCompact: Bool { appearance == .compact }
 
+    /// `user_decoration` / `channel_decoration`: badges and images with an
+    /// `id` are clickable there.
+    var isDecorationSlot: Bool {
+        let kind = PluginSlotKey(pluginKey: pluginKey, slot: slot).slotKind
+        return kind == "user_decoration" || kind == "channel_decoration"
+    }
+
     /// Only plugin windows give the tree its own scrolling area. Every other
     /// slot is hosted inside a scroll view or a fixed-size bar (Settings card,
     /// inspector, stage, HUD), where `Form`, `List` and `ScrollView` would
@@ -176,9 +183,17 @@ enum SUIStyle {
 // MARK: - Node views
 
 /// Dispatches on the node type. Unknown types render as nothing.
+extension EnvironmentValues {
+    /// Set by the docked stage and the PiP panel: the plugin window's content
+    /// must fit the space it is given (no inner scrolling), so video players
+    /// shrink to fit instead of pushing their controls out of view.
+    @Entry var pluginContentFitsContainer: Bool = false
+}
+
 struct SUINodeView: View {
     let node: SUINode
     let env: SUIEnvironment
+    @Environment(\.pluginContentFitsContainer) private var fitsContainer
 
     var body: some View {
         switch node.kind {
@@ -195,7 +210,12 @@ struct SUINodeView: View {
                 SUIChildren(nodes: node.children, env: env)
             }
         case .scroll:
-            if env.allowsScrollingContainers {
+            if fitsContainer {
+                VStack(alignment: .leading, spacing: 8) {
+                    SUIChildren(nodes: node.children, env: env)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else if env.allowsScrollingContainers {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         SUIChildren(nodes: node.children, env: env)
@@ -243,15 +263,23 @@ struct SUINodeView: View {
         case .markdown:
             SUIMarkdownView(text: node.string("text") ?? "", compact: env.isCompact)
         case .image:
-            SUIImageView(node: node, env: env)
+            SUIDecorationClickTarget(node: node, env: env) {
+                SUIImageView(node: node, env: env)
+            }
         case .badge:
-            SUIBadgeView(node: node, env: env)
+            SUIDecorationClickTarget(node: node, env: env) {
+                SUIBadgeView(node: node, env: env)
+            }
         case .progress:
             SUIProgressView(node: node, env: env)
         case .link:
             SUILinkView(node: node)
         case .video:
-            SUIVideoView(node: node)
+            if node.showsPlayerControls {
+                SUIVideoPlayerView(node: node, env: env)
+            } else {
+                SUIVideoView(node: node)
+            }
         case .button:
             SUIButtonView(node: node, env: env)
         case .toggle:
@@ -376,14 +404,34 @@ private struct SUIBadgeView: View {
 
     var body: some View {
         let color = SUIStyle.color(node.string("color"))
-        let content = HStack(spacing: 4) {
+        let content = HStack(spacing: env.isCompact ? 3 : 4) {
             if let symbol = node.string("symbol") {
                 Image(systemName: symbol)
             }
             Text(node.string("text") ?? "")
                 .lineLimit(1)
         }
-        if env.isGlass {
+        if node.isFilledBadge {
+            // Solid pill (e.g. a red "LIVE" marker) that draws attention.
+            let fill = color ?? Color.accentColor
+            if env.isGlass {
+                content
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .fixedSize()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .glassEffect(.regular.tint(fill), in: .capsule)
+            } else {
+                content
+                    .font(env.isCompact ? .system(size: 9, weight: .heavy) : .caption.bold())
+                    .foregroundStyle(.white)
+                    .fixedSize()
+                    .padding(.horizontal, env.isCompact ? 5 : 7)
+                    .padding(.vertical, env.isCompact ? 1.5 : 2)
+                    .background(fill, in: Capsule())
+            }
+        } else if env.isGlass {
             content
                 .font(.caption.bold())
                 .fixedSize()
@@ -448,6 +496,32 @@ private struct SUIVideoView: View {
                 .aspectRatio(CGFloat(aspect), contentMode: fill ? .fill : .fit)
                 .frame(minWidth: 80, minHeight: 45)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+}
+
+/// In decoration slots, a badge or image with an `id` reports `click` (with
+/// the decoration's `{conn, session}` / `{conn, channel}` context). A plain
+/// button keeps the row's own selection and context menu working.
+private struct SUIDecorationClickTarget<Content: View>: View {
+    let node: SUINode
+    let env: SUIEnvironment
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if env.isDecorationSlot, let id = node.nodeId {
+            Button {
+                env.send(id, SUIEvent.click)
+            } label: {
+                content()
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .pointerStyle(.link)
+            .help(node.string("text") ?? node.string("label") ?? "")
+            .accessibilityAddTraits(.isButton)
+        } else {
+            content()
         }
     }
 }

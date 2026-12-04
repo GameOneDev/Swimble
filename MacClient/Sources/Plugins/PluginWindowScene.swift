@@ -56,6 +56,10 @@ struct PluginWindowView: View {
 
     private var options: PluginWindowOptions? { PluginCenter.shared.windows[windowID] }
     private var isOpen: Bool { options != nil }
+    /// False once the plugin closed the window, or a stage window moved back
+    /// into the server window (docked or PiP).
+    private var showsAsWindow: Bool { PluginCenter.shared.showsAsWindow(windowID) }
+    private var isStage: Bool { options?.isStage ?? false }
 
     var body: some View {
         let windowOptions = options ?? PluginWindowOptions()
@@ -72,23 +76,52 @@ struct PluginWindowView: View {
             .navigationTitle(title)
             .background(PluginWindowLevelSetter(floating: windowOptions.floating ?? false).frame(width: 0, height: 0))
             .pluginWindowOpener()
-            .onChange(of: isOpen) { _, open in
-                if !open { dismiss() }
+            .toolbar {
+                if isStage {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            withAnimation(.snappy) {
+                                PluginCenter.shared.setStageMode(windowID, .docked)
+                            }
+                        } label: {
+                            Label("Dock in Main Window", systemImage: "dock.arrow.down.rectangle")
+                        }
+                        .help("Dock in Main Window")
+                    }
+                }
+            }
+            .onChange(of: showsAsWindow) { _, shown in
+                // Closed by the plugin, or docked / minimized back into the
+                // server window: only this NSWindow goes away.
+                if !shown { dismiss() }
             }
             .task {
-                // A window restored by the system after relaunch has no request behind it.
-                if !isOpen { dismiss() }
+                // A window restored by the system after relaunch has no request
+                // behind it (or its stage window is docked right now).
+                if !showsAsWindow { dismiss() }
             }
             .onDisappear {
-                // Closed by the user: forget it so a later open_window opens it again.
-                if PluginCenter.shared.windows[windowID] != nil {
-                    PluginCenter.shared.closeWindow(pluginKey: windowID.pluginKey, windowId: windowID.windowId)
+                // Closed by the user: forget it so a later open_window opens it
+                // again. A stage window that left window mode is still open
+                // (docked or PiP) and must not be closed here.
+                if PluginCenter.shared.showsAsWindow(windowID) {
+                    PluginCenter.shared.userClosedWindow(windowID)
                 }
             }
     }
 
     @ViewBuilder
     private var content: some View {
+        PluginWindowContent(windowID: windowID)
+    }
+}
+
+/// A plugin window's `window:<id>` tree, shared by the window scene and the
+/// docked / PiP stage in the server window.
+struct PluginWindowContent: View {
+    let windowID: PluginWindowID
+
+    var body: some View {
         if let tree = PluginCenter.shared.tree(pluginKey: windowID.pluginKey, slot: windowID.slot) {
             SUIRenderer(tree: tree, pluginId: windowID.pluginKey, slot: windowID.slot)
                 .id(PluginSlotKey(pluginKey: windowID.pluginKey, slot: windowID.slot))

@@ -8,6 +8,8 @@ public struct ServerSplitView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     /// The user's choice for the plugin inspector (shown only when a plugin fills it).
     @State private var showPluginInspector = true
+    /// Size of the detail column (docked stage height, PiP placement).
+    @State private var detailSize: CGSize = .zero
     @Environment(\.openSettings) private var openSettings
 
     public init(store: MumbleStore) {
@@ -38,6 +40,16 @@ public struct ServerSplitView: View {
         return !PluginCenter.shared.trees(forSlot: slot).isEmpty
     }
 
+    /// Plugin stage windows docked above this window's chat.
+    private var dockedStageWindows: [PluginWindowID] {
+        PluginCenter.shared.stageWindows(for: store, mode: .docked)
+    }
+
+    /// Plugin stage windows minimized to PiP inside this window.
+    private var pipStageWindows: [PluginWindowID] {
+        PluginCenter.shared.stageWindows(for: store, mode: .pip)
+    }
+
     private func formatDuration(_ duration: TimeInterval) -> String {
         let minutes = Int(duration) / 60
         let seconds = Int(duration) % 60
@@ -61,9 +73,26 @@ public struct ServerSplitView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     Divider()
                 }
+                // Dockable plugin windows (`"presentation": "stage"`), docked mode.
+                let docked = dockedStageWindows
+                if !docked.isEmpty {
+                    PluginStageDock(windows: docked, columnHeight: detailSize.height)
+                }
                 ChatAndActivityView(store: store, showConnectSheet: $showConnectSheet)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { size in
+                detailSize = size
+            }
+            // Dockable plugin windows minimized to picture in picture.
+            .overlay(alignment: .topLeading) {
+                let pip = pipStageWindows
+                if !pip.isEmpty {
+                    PluginStagePiPLayer(windows: pip, containerSize: detailSize)
+                }
+            }
         }
         // Plugin side panel (`inspector:<conn>`).
         .inspector(isPresented: Binding(
@@ -116,6 +145,11 @@ public struct ServerSplitView: View {
         }
         .sheet(item: $store.serverIdentityChallenge) { challenge in
             ServerIdentityReview(store: store, challenge: challenge)
+        }
+        .onDisappear {
+            // Docked/PiP plugin stage windows move to another server window
+            // (or close) instead of playing on in a window that is gone.
+            PluginCenter.shared.serverWindowWillClose(store)
         }
         .toolbar {
             // Plugin status chips (`status` slot).

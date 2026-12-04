@@ -41,6 +41,12 @@ public final class PluginCenter {
     /// Set when a plugin asked to open/raise a window; the window scene
     /// consumes it with `consumeWindowOpenRequest()`.
     public private(set) var pendingWindowOpen: PluginWindowID?
+    /// How each open `"presentation": "stage"` window is shown right now
+    /// (docked above the chat, in-window picture in picture, or its own window).
+    public private(set) var stageModes: [PluginWindowID: PluginStageMode] = [:]
+    /// Host connection whose server window shows a docked/PiP stage window
+    /// (the plugin's bound connection, else the focused window's at open time).
+    private var stageHosts: [PluginWindowID: StageHostRef] = [:]
 
     /// Pending "‹Plugin› asks" sheets (presented by PromptPresenter).
     public private(set) var prompts: [PluginPrompt] = []
@@ -173,6 +179,8 @@ public final class PluginCenter {
         // disabled plugins clear their trees through the delegate.
         uiTrees = uiTrees.filter { known.contains($0.key.pluginKey) }
         windows = windows.filter { known.contains($0.key.pluginKey) }
+        stageModes = stageModes.filter { windows[$0.key] != nil }
+        stageHosts = stageHosts.filter { windows[$0.key] != nil }
         // Rust has no cancel for bind and permission requests: withdraw those
         // of plugins that are no longer running (disabled or removed).
         let loaded = Set(plugins.filter(\.loaded).map(\.key))
@@ -338,19 +346,132 @@ public final class PluginCenter {
 
     func openWindow(pluginKey: String, windowId: String, optionsJSON: String) {
         let id = PluginWindowID(pluginKey: pluginKey, windowId: windowId)
-        windows[id] = PluginWindowOptions.parse(optionsJSON)
-        pendingWindowOpen = id
+        let options = PluginWindowOptions.parse(optionsJSON)
+        windows[id] = options
+        guard options.isStage else {
+            stageModes.removeValue(forKey: id)
+            stageHosts.removeValue(forKey: id)
+            pendingWindowOpen = id
+            return
+        }
+        // A stage window keeps its current mode when raised again; otherwise
+        // it opens the way the user last left it (docked by default).
+        var mode = stageModes[id] ?? Self.rememberedStageMode(id) ?? .docked
+        if mode != .window {
+            if stageModes[id] == nil { resolveStageHost(id) }
+            // No server window to dock into: fall back to a plain window.
+            if stageHostStore(for: id) == nil { mode = .window }
+        }
+        stageModes[id] = mode
+        if mode == .window { pendingWindowOpen = id }
     }
 
     func closeWindow(pluginKey: String, windowId: String) {
         let id = PluginWindowID(pluginKey: pluginKey, windowId: windowId)
         windows.removeValue(forKey: id)
+        stageModes.removeValue(forKey: id)
+        stageHosts.removeValue(forKey: id)
         if pendingWindowOpen == id { pendingWindowOpen = nil }
     }
 
+    /// The user closed a plugin window (any presentation). Forget it and tell
+    /// the plugin with a `close` UI event on slot `window:<id>`, node `window`.
+    public func userClosedWindow(_ id: PluginWindowID) {
+        guard windows[id] != nil else { return }
+        closeWindow(pluginKey: id.pluginKey, windowId: id.windowId)
+        sendUiEvent(pluginKey: id.pluginKey,
+                    json: SUIEvent.json(slot: id.slot, node: "window", action: SUIEvent.close, value: .null, context: [:]))
+    }
+
+    /// The next window the `plugin-window` WindowGroup must open (or raise).
+    /// Docked and PiP stage windows never open a WindowGroup window.
     public func consumeWindowOpenRequest() -> PluginWindowID? {
         defer { pendingWindowOpen = nil }
-        return pendingWindowOpen
+        guard let id = pendingWindowOpen else { return nil }
+        if windows[id]?.isStage == true, stageModes[id] != .window { return nil }
+        return id
+    }
+
+    // MARK: Stage windows
+
+    /// Whether `id` is an open stage window that should currently be shown
+    /// as its own window (window mode), or a regular plugin window.
+    public func showsAsWindow(_ id: PluginWindowID) -> Bool {
+        guard let options = windows[id] else { return false }
+        return !options.isStage || stageModes[id] == .window
+    }
+
+    /// Switch an open stage window between docked, PiP and window mode. The
+    /// plugin is not told: only closing it is reported.
+    public func setStageMode(_ id: PluginWindowID, _ mode: PluginStageMode) {
+        guard windows[id]?.isStage == true, stageModes[id] != mode else { return }
+        if mode != .window {
+            resolveStageHost(id)
+            guard stageHostStore(for: id) != nil else { return }
+        }
+        stageModes[id] = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.stageModeDefaultsKey(id))
+        if mode == .window {
+            pendingWindowOpen = id
+        } else if pendingWindowOpen == id {
+            pendingWindowOpen = nil
+        }
+    }
+
+    /// Stage windows `store`'s server window shows in `mode` (docked or PiP).
+    public func stageWindows(for store: MumbleStore, mode: PluginStageMode) -> [PluginWindowID] {
+        stageModes
+            .filter { $0.value == mode && windows[$0.key] != nil && stageHostStore(for: $0.key) === store }
+            .map(\.key)
+            .sorted { ($0.pluginKey, $0.windowId) < ($1.pluginKey, $1.windowId) }
+    }
+
+    /// The server window hosting a docked/PiP stage window: the one of its
+    /// recorded connection while that is still open, else the focused one.
+    public func stageHostStore(for id: PluginWindowID) -> MumbleStore? {
+        // Pinned to one server window (not to its connection, which goes away
+        // while it reconnects), so the stage never follows focus around.
+        if let store = stageHosts[id]?.store { return store }
+        return MumbleStore.activeStores.first
+    }
+
+    /// A server window is going away: move its docked/PiP stage windows to
+    /// another server window, or close them (telling the plugin, as a user
+    /// close would) when none is left, so nothing keeps playing unseen.
+    public func serverWindowWillClose(_ store: MumbleStore) {
+        let hosted = stageModes.filter { $0.value != .window && stageHosts[$0.key]?.store === store }.map(\.key)
+        guard !hosted.isEmpty else { return }
+        let other = MumbleStore.activeStores.first { $0 !== store }
+        for id in hosted {
+            if let other {
+                stageHosts[id] = StageHostRef(other)
+            } else {
+                userClosedWindow(id)
+            }
+        }
+    }
+
+    /// Record which connection's window hosts `id`: the plugin's bound
+    /// connection, else the focused window's.
+    private func resolveStageHost(_ id: PluginWindowID) {
+        let stores = MumbleStore.activeStores
+        let focused = GlobalPTT.shared.activeStore ?? stores.first
+        let bound = plugin(id.pluginKey)?.boundConnection.flatMap { conn in
+            stores.first { $0.pluginConnection == conn }
+        }
+        if let host = bound ?? focused {
+            stageHosts[id] = StageHostRef(host)
+        } else {
+            stageHosts.removeValue(forKey: id)
+        }
+    }
+
+    static func stageModeDefaultsKey(_ id: PluginWindowID) -> String {
+        "Swimble_PluginStageMode.\(id.pluginKey).\(id.windowId)"
+    }
+
+    private static func rememberedStageMode(_ id: PluginWindowID) -> PluginStageMode? {
+        UserDefaults.standard.string(forKey: stageModeDefaultsKey(id)).flatMap(PluginStageMode.init(rawValue:))
     }
 
     // MARK: Prompts, bind and permission requests
@@ -943,12 +1064,23 @@ public struct PluginWindowID: Codable, Hashable, Sendable {
     public var slot: String { PluginSlotKey.windowSlot(windowId) }
 }
 
+/// Weak pin of the server window hosting a docked/PiP stage window.
+final class StageHostRef {
+    weak var store: MumbleStore?
+    init(_ store: MumbleStore) { self.store = store }
+}
+
 public struct PluginWindowOptions: Codable, Hashable, Sendable {
     public var title: String?
     public var width: Double?
     public var height: Double?
     public var resizable: Bool?
     public var floating: Bool?
+    /// `"window"` (default) or `"stage"` (dockable in the server window).
+    public var presentation: String?
+
+    /// A dockable stage window (`"presentation": "stage"`).
+    public var isStage: Bool { presentation == "stage" }
 
     public static func parse(_ json: String) -> PluginWindowOptions {
         guard !json.isEmpty, let data = json.data(using: .utf8), let value = try? JSONDecoder().decode(PluginWindowOptions.self, from: data) else {
@@ -956,6 +1088,17 @@ public struct PluginWindowOptions: Codable, Hashable, Sendable {
         }
         return value
     }
+}
+
+/// How a stage window (`"presentation": "stage"`) is shown; the user picks it
+/// and the host remembers it per plugin window id.
+public enum PluginStageMode: String, Codable, Hashable, Sendable {
+    /// Docked above the chat of the hosting server window.
+    case docked
+    /// Small floating panel inside the hosting server window.
+    case pip
+    /// Its own window (the `plugin-window` WindowGroup).
+    case window
 }
 
 public struct PluginCaptureChip: Identifiable, Hashable, Sendable {

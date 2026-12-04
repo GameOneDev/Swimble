@@ -43,7 +43,7 @@ validates every document and forwards complete trees to the UI.
 | `channel_menu` | Channel context menu | Events carry `context.conn`, `context.channel`. |
 | `app_menu` | The Plugins menu | |
 | `menubar` | MenuBarExtra | |
-| `channel_decoration` / `user_decoration` | Badges/icons in the channel tree | Root children carry `"for": <channel id / session>` and `"conn"`. |
+| `channel_decoration` / `user_decoration` | Badges/icons in the channel tree | Root children carry `"for": <channel id / session>` and `"conn"`. A `badge`/`image` with an `"id"` is clickable (v2, see [Clickable decorations](#clickable-decorations-swimbleui-v2)). |
 | `status` | Window status chips | |
 | `overlay` | Floating speaker overlay | Usually via `swimble.overlay`. |
 
@@ -75,10 +75,10 @@ and is what events report.
 | `label` | `text`, `style?` (`body`, `headline`, `caption`, `title`, `monospaced`), `symbol?`, `color?` |
 | `markdown` | `text` (CommonMark subset: emphasis, code, links) |
 | `image` | `symbol` (SF Symbol name), `color?`, `size?` |
-| `badge` | `text`, `color?`, `symbol?` |
+| `badge` | `text`, `color?`, `symbol?`, `style?` (`tinted` = default tinted capsule, `filled` = solid `color` background with white bold text; v2) |
 | `progress` | `value?` (absent = indeterminate), `total?` (default 1), `label?` |
 | `link` | `label`, `url` (`http`, `https`, `mailto` only) |
-| `video` | `surface_id` (from `video->create_surface`), `aspect?`, `fit?` (`fit`/`fill`) |
+| `video` | `surface_id` (from `video->create_surface`), `aspect?`, `fit?` (`fit`/`fill`); player fields below (v2) |
 
 ### Controls (require `id`)
 
@@ -94,6 +94,83 @@ and is what events report.
 
 Controls are not two-way bound: the host shows the user's change immediately
 and the plugin confirms (or reverts) it by updating the tree.
+
+## `swimble.ui` version 2 additions
+
+These fields are part of `sui/1` (documents keep `"v": "sui/1"`). Hosts
+offering `swimble.ui` version 1 ignore them, so use them only when
+`get_service` reported version 2 or later. Badge `style` values are checked
+(`tinted`, `filled`; anything else is `SWIMBLE_INVALID_ARG`).
+
+### Native player controls (`swimble.ui` v2)
+
+A `video` node with `"controls": true` gets native player chrome drawn by
+Swimble over the video. Without `controls` (default `false`) the video is
+shown plain, exactly as before.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `controls` | bool, default `false` | Draw the player chrome. |
+| `title` | string | Overlay title (top left). |
+| `subtitle` | string | Small secondary text under the title (e.g. status). |
+| `live` | bool | Red "LIVE" pill in the overlay. |
+| `volume` | number ≥ 0 | Current volume. Its presence shows the volume control. |
+| `volume_max` | number > 0, default 1 | Slider maximum (e.g. `2` = 200 %). |
+| `muted` | bool | Mute state. |
+| `stats` | `[{"label": string, "value": string}]`, at most 32 (label ≤ 128 B, value ≤ 1 KiB) | The Info button toggles a translucent monospaced overlay listing them. |
+| `menu` | array of nodes | Items of the gear pull-down: only `button`, `toggle`, `picker`, `divider` and `menu` (nested menus follow the same rule). |
+
+* A `video` with `controls: true` **and** `volume` needs an `id`; volume and
+  mute events are reported on it:
+
+  | `action` | `value` |
+  |---|---|
+  | `volume` | number (sent when the slider is released) |
+  | `mute` | bool |
+
+* Items of `menu` are ordinary nodes: they need their own unique `id`s, report
+  their usual events with their own ids, count toward the node and depth
+  limits, and can be addressed by patches.
+* Fullscreen (button, double-click, Esc to leave) is handled by the host and
+  sends no events. The chrome is compact and hides itself shortly after the
+  pointer stops moving over the video.
+* Controls are not two-way bound here either: after a `volume`/`mute` event,
+  update `volume`/`muted` in the tree.
+
+```json
+{ "type": "video", "id": "tile.1.video", "surface_id": 3, "controls": true,
+  "title": "Alice", "subtitle": "Watching", "live": true,
+  "volume": 1.0, "volume_max": 2, "muted": false,
+  "stats": [ { "label": "Resolution", "value": "1920×1080" }, { "label": "FPS", "value": "60" } ],
+  "menu": [ { "type": "button", "id": "tile.1.stop", "label": "Stop Watching", "role": "destructive" } ] }
+```
+
+### Clickable decorations (`swimble.ui` v2)
+
+In `user_decoration` and `channel_decoration`, a `badge` or `image` with an
+`"id"` is a button: clicking it sends `action: "click"`, `node: <id>` with the
+decoration's context (`{"conn","session"}` for users, `{"conn","channel"}` for
+channels). The row's own selection and context menu keep working. Without an
+`id` nothing changes.
+
+```json
+{ "type": "badge", "id": "live.17", "for": 17, "conn": 0,
+  "text": "LIVE", "symbol": "display", "color": "red", "style": "filled" }
+```
+
+### Window presentation (`swimble.ui` v2)
+
+`ui->open_window(host, id, options)` accepts `"presentation"`:
+`"window"` (default) or `"stage"`. A stage window is dockable: by default it is
+docked above the chat of the server window the plugin is bound to, and the user
+can minimize it to an in-window picture-in-picture panel or pop it out into a
+separate window. The host remembers the user's choice per window id.
+`close_window` closes it in any mode.
+
+When the user closes a plugin window (any presentation, any window), a v2 host
+sends a UI event with `"slot": "window:<id>"`, `"node": "window"`,
+`"action": "close"`. Switching between docked, PiP and window mode sends
+nothing.
 
 ## Events
 
@@ -126,6 +203,7 @@ Interaction arrives as `SWIMBLE_EV_UI` on plugin-main. `SwimbleEvent.json`:
 * `replace` swaps the node and its subtree.
 * `insert` adds to `parent.children` at `index` (default: end).
 * `remove` deletes a node (not the root).
+* Ids are found among `children` and, for `video` nodes, `menu` items.
 
 Ops apply in order; the result is validated again. If any op fails, the
 whole patch is rejected and the tree is unchanged.
