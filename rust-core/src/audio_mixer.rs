@@ -67,6 +67,19 @@ impl Default for FetchedUser {
     }
 }
 
+/// Frame duration in ms of an Opus packet (TOC config, RFC 6716 §3.1).
+fn opus_frame_ms(payload: &[u8]) -> f32 {
+    let Some(&toc) = payload.first() else {
+        return 0.0;
+    };
+    let config = toc >> 3;
+    match config {
+        0..=11 => [10.0, 20.0, 40.0, 60.0][(config % 4) as usize],
+        12..=15 => [10.0, 20.0][(config % 2) as usize],
+        _ => [2.5, 5.0, 10.0, 20.0][(config % 4) as usize],
+    }
+}
+
 /// Channel count of an Opus packet (TOC byte, RFC 6716 §3.1).
 fn opus_packet_channels(payload: &[u8]) -> usize {
     match payload.first() {
@@ -145,6 +158,8 @@ pub struct UserAudioState {
     /// (music bots); Opus upmixes any later mono packets.
     channels: usize,
     spatialized: bool,
+    /// Channel count last written to the log (0 = not yet).
+    logged_channels: usize,
     sequence: Option<u64>,
     packets: BTreeMap<u64, Vec<u8>>,
     last_frame_samples: usize,
@@ -172,6 +187,7 @@ impl UserAudioState {
             jitter_queue: VecDeque::with_capacity(9600),
             channels: 1,
             spatialized: false,
+            logged_channels: 0,
             sequence: None,
             packets: BTreeMap::new(),
             last_frame_samples: 960,
@@ -420,6 +436,22 @@ impl AudioMixer {
         }
 
         if !packet.opus_payload.is_empty() {
+            let packet_channels = opus_packet_channels(&packet.opus_payload);
+            if packet_channels != user.logged_channels {
+                // Diagnostics (once per format change, not per packet).
+                eprintln!(
+                    "[audio] session {session_id}: receiving {} Opus, {} ms frames, {} bytes/packet{}",
+                    if packet_channels == 2 { "stereo" } else { "mono" },
+                    opus_frame_ms(&packet.opus_payload),
+                    packet.opus_payload.len(),
+                    if user.channels == 2 || packet_channels == 2 {
+                        ", decoded as stereo"
+                    } else {
+                        ""
+                    },
+                );
+                user.logged_channels = packet_channels;
+            }
             if user.channels == 1 && opus_packet_channels(&packet.opus_payload) == 2 {
                 // Stereo sender: decode in stereo from now on. Queued mono
                 // audio is duplicated into both channels.
