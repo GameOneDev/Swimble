@@ -36,6 +36,9 @@ pub const MAX_STAT_LABEL: usize = 128;
 pub const MAX_STAT_VALUE: usize = 1024;
 /// Node types allowed in a `video` node's `menu` (and in nested `menu`s there).
 pub const VIDEO_MENU_TYPES: &[&str] = &["button", "toggle", "picker", "divider", "menu"];
+
+/// Most `actions` (control-bar buttons) a `video` node may have.
+pub const MAX_VIDEO_ACTIONS: usize = 4;
 /// Accepted values of a `badge`'s `style`.
 pub const BADGE_STYLES: &[&str] = &["tinted", "filled"];
 
@@ -406,6 +409,8 @@ pub enum Node {
         stats: Vec<VideoStat>,
         #[serde(default)]
         menu: Vec<Node>,
+        #[serde(default)]
+        actions: Vec<Node>,
     },
     #[serde(other)]
     Unknown,
@@ -661,11 +666,30 @@ impl Walker {
             Some(_) => return Err(invalid("video \"stats\" must be an array")),
         }
         match obj.get("menu") {
-            None | Some(Value::Null) => Ok(()),
+            None | Some(Value::Null) => {}
             Some(Value::Array(items)) => items
                 .iter()
-                .try_for_each(|c| self.node_in(c, depth + 1, true)),
-            Some(_) => Err(invalid("video \"menu\" must be an array")),
+                .try_for_each(|c| self.node_in(c, depth + 1, true))?,
+            Some(_) => return Err(invalid("video \"menu\" must be an array")),
+        }
+        // Control-bar buttons: icon buttons the host shows next to the
+        // player's own controls.
+        match obj.get("actions") {
+            None | Some(Value::Null) => Ok(()),
+            Some(Value::Array(items)) => {
+                if items.len() > MAX_VIDEO_ACTIONS {
+                    return Err(UiTreeError::TooLarge(format!(
+                        "more than {MAX_VIDEO_ACTIONS} video actions"
+                    )));
+                }
+                items.iter().try_for_each(|c| {
+                    if c.get("type").and_then(Value::as_str) != Some("button") {
+                        return Err(invalid("video \"actions\" may only hold buttons"));
+                    }
+                    self.node_in(c, depth + 1, true)
+                })
+            }
+            Some(_) => Err(invalid("video \"actions\" must be an array")),
         }
     }
 }
@@ -784,9 +808,9 @@ fn find_mut<'a>(node: &'a mut Value, id: &str) -> Option<&'a mut Value> {
         return Some(node);
     }
     let obj = node.as_object_mut()?;
-    // `children`, plus the items of a `video` node's `menu`.
+    // `children`, plus the items of a `video` node's `menu` and `actions`.
     obj.iter_mut()
-        .filter(|(k, _)| k.as_str() == "children" || k.as_str() == "menu")
+        .filter(|(k, _)| matches!(k.as_str(), "children" | "menu" | "actions"))
         .filter_map(|(_, v)| v.as_array_mut())
         .flat_map(|a| a.iter_mut())
         .find_map(|c| find_mut(c, id))
@@ -796,10 +820,10 @@ fn remove_by_id(node: &mut Value, id: &str) -> bool {
     let Some(obj) = node.as_object_mut() else {
         return false;
     };
-    // `children`, plus the items of a `video` node's `menu`.
+    // `children`, plus the items of a `video` node's `menu` and `actions`.
     for (_, v) in obj
         .iter_mut()
-        .filter(|(k, _)| k.as_str() == "children" || k.as_str() == "menu")
+        .filter(|(k, _)| matches!(k.as_str(), "children" | "menu" | "actions"))
     {
         let Some(list) = v.as_array_mut() else {
             continue;
@@ -1141,6 +1165,29 @@ mod tests {
         }
         let e = validate_document(&doc(player(json!({ "menu": [m] })))).unwrap_err();
         assert!(matches!(e, UiTreeError::TooLarge(_)));
+    }
+
+    #[test]
+    fn video_actions_are_validated() {
+        let ok = player(json!({"actions":[
+            {"type":"button","id":"a.stop","label":"Stop","symbol":"xmark.circle","role":"cancel"}
+        ]}));
+        assert!(validate_document(&doc(ok)).is_ok());
+        for bad in [
+            player(json!({"actions":{}})),
+            player(json!({"actions":[{"type":"toggle","id":"t","label":"T","value":true}]})),
+            player(json!({"actions":[{"type":"button","label":"no id"}]})),
+            player(json!({"actions":[{"type":"button","id":"tile.1.video","label":"dup"}]})),
+        ] {
+            assert!(validate_document(&doc(bad.clone())).is_err(), "{bad}");
+        }
+        let many: Vec<Value> = (0..=MAX_VIDEO_ACTIONS)
+            .map(|i| json!({"type":"button","id":format!("a{i}"),"label":"x"}))
+            .collect();
+        assert!(matches!(
+            validate_document(&doc(player(json!({ "actions": many })))),
+            Err(UiTreeError::TooLarge(_))
+        ));
     }
 
     #[test]

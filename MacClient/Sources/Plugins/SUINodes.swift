@@ -167,6 +167,20 @@ public struct SUINode: Identifiable, Hashable, Sendable {
         return result
     }
 
+    /// Video player `actions`: buttons shown as icons in the control bar
+    /// (at most 4; only `button` nodes with an `id`).
+    public var actionNodes: [SUINode] {
+        let entries = props["actions"]?.arrayValue ?? []
+        var result: [SUINode] = []
+        for (index, entry) in entries.enumerated() {
+            guard result.count < 4,
+                  let node = SUINode.decode(entry, path: "\(path).actions.\(index)", depth: 2),
+                  node.kind == .button, node.nodeId != nil else { continue }
+            result.append(node)
+        }
+        return result
+    }
+
     /// `badge.style == "filled"`: solid color background, white text.
     public var isFilledBadge: Bool { string("style") == "filled" }
 

@@ -119,6 +119,7 @@ shown plain, exactly as before.
 | `muted` | bool | Mute state. |
 | `stats` | `[{"label": string, "value": string}]`, at most 32 (label ≤ 128 B, value ≤ 1 KiB) | The Info button toggles a translucent monospaced overlay listing them. |
 | `menu` | array of nodes | Items of the gear pull-down: only `button`, `toggle`, `picker`, `divider` and `menu` (nested menus follow the same rule). |
+| `actions` | array of `button` nodes (max 4) | Shown as icon buttons in the control bar (`symbol`; `label` is the tooltip; `role: "destructive"` draws it red). Use for the main action, e.g. Stop watching. Their `click` events use their own ids. |
 
 * A `video` with `controls: true` **and** `volume` needs an `id`; volume and
   mute events are reported on it:

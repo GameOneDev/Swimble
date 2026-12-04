@@ -379,7 +379,7 @@ Needs `ui`. The `overlay` slot additionally needs `overlay`.
   - **Window:** a separate window with a "Dock in Main Window" toolbar button.
 
   Swimble remembers the user's last mode per window id and reuses it the next time you open that window. Only one presentation is shown at a time. When the user closes a plugin window in any mode (or a plain window), a version 2 host sends a UI event with slot `window:<id>`, node `window`, action `close`; switching modes sends nothing.
-- **Native video player:** a `video` node with `"controls": true` gets player chrome drawn by Swimble (title, LIVE pill, volume, a settings menu, a debug-info overlay, fullscreen). See [`sui-1.md`](rust-core/include/sui-1.md#native-player-controls-swimbleui-v2).
+- **Native video player:** a `video` node with `"controls": true` gets player chrome drawn by Swimble (title, LIVE pill, volume, up to four icon `actions` in the control bar, a settings menu, a debug-info overlay, fullscreen). See [`sui-1.md`](rust-core/include/sui-1.md#native-player-controls-swimbleui-v2).
 - **Badges:** `"style": "filled"` (a solid capsule; `"color": "red"` makes a live pill), and badges or images with an `"id"` in `user_decoration` / `channel_decoration` are clickable (`click` events with the decoration's context).
 
 - **Limits:**

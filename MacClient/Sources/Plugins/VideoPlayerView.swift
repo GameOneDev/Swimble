@@ -125,6 +125,20 @@ struct SUIVideoPlayerView: View {
         HStack(spacing: 2) {
             if showsVolume { volumeControls }
             Spacer(minLength: 4)
+            ForEach(node.actionNodes) { action in
+                let label = action.string("label") ?? ""
+                let destructive = action.string("role") == "destructive"
+                Button {
+                    env.send(action.nodeId ?? "", SUIEvent.click)
+                } label: {
+                    VideoPlayerButtonLabel(symbol: action.string("symbol") ?? "questionmark.circle", large: isFullscreen)
+                        .foregroundStyle(destructive ? Color.red : Color.white)
+                }
+                .buttonStyle(.plain)
+                .disabled(action.bool("disabled") == true)
+                .help(label)
+                .accessibilityLabel(label)
+            }
             if !node.stats.isEmpty {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { showsStats.toggle() }
@@ -453,6 +467,7 @@ final class VideoPlayerFullscreen {
     @ObservationIgnored private var delegate: VideoPlayerFullscreenWindowDelegate?
     @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private var onClosed: (@MainActor () -> Void)?
+    @ObservationIgnored private var savedPresentationOptions: NSApplication.PresentationOptions?
 
     init(node: SUINode, env: SUIEnvironment) {
         self.node = node
@@ -465,30 +480,38 @@ final class VideoPlayerFullscreen {
         self.env = env
     }
 
+    /// Show the player in a borderless window covering `screen`, with the
+    /// Dock and menu bar hidden. Native full screen (`toggleFullScreen`) is not
+    /// used: its resize animation fights SwiftUI's window sizing and AppKit
+    /// throws ("more Update Constraints in Window passes than there are views").
     func present(on screen: NSScreen?, onClosed: @escaping @MainActor () -> Void) {
         guard window == nil else { return }
         self.onClosed = onClosed
-        let frame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
-        let window = NSWindow(contentRect: frame,
-                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-                              backing: .buffered,
-                              defer: false,
-                              screen: screen)
+        let frame = (screen ?? NSScreen.main)?.frame ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
+        // No `screen:` argument: with it, the rect would be read relative to
+        // that screen's origin instead of in global coordinates.
+        let window = VideoPlayerFullscreenWindow(contentRect: frame,
+                                                 styleMask: [.borderless],
+                                                 backing: .buffered,
+                                                 defer: false)
         window.title = node.string("title") ?? "Video"
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
         window.backgroundColor = .black
-        window.collectionBehavior = [.fullScreenPrimary, .managed]
+        window.collectionBehavior = [.fullScreenNone, .moveToActiveSpace]
+        window.hidesOnDeactivate = false
 
-        let controller = NSHostingController(rootView: VideoPlayerFullscreenRoot(session: self))
-        controller.sizingOptions = []
-        window.contentViewController = controller
+        // A fixed-size hosting view: the window never takes its size from
+        // the SwiftUI content, and safe-area changes cannot resize it.
+        let hosting = NSHostingView(rootView: VideoPlayerFullscreenRoot(session: self))
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        hosting.frame = NSRect(origin: .zero, size: frame.size)
+        hosting.autoresizingMask = [.width, .height]
+        window.contentView = hosting
         window.setFrame(frame, display: false)
 
         let delegate = VideoPlayerFullscreenWindowDelegate()
         delegate.onWillClose = { [weak self] in self?.windowWillClose() }
-        delegate.onDidExitFullScreen = { [weak self] in self?.window?.close() }
         window.delegate = delegate
         self.delegate = delegate
         self.window = window
@@ -504,20 +527,15 @@ final class VideoPlayerFullscreen {
             return handled ? nil : event
         }
 
+        savedPresentationOptions = NSApp.presentationOptions
+        NSApp.activate()
+        NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar]
         window.makeKeyAndOrderFront(nil)
-        Task { @MainActor [weak window] in
-            window?.toggleFullScreen(nil)
-        }
     }
 
-    /// Leave full screen (the window closes when the animation ends).
+    /// Leave full screen.
     func exit() {
-        guard let window else { return }
-        if window.styleMask.contains(.fullScreen) {
-            window.toggleFullScreen(nil)
-        } else {
-            window.close()
-        }
+        window?.close()
     }
 
     /// Close at once (the inline player went away).
@@ -530,13 +548,17 @@ final class VideoPlayerFullscreen {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+        if let savedPresentationOptions {
+            NSApp.presentationOptions = savedPresentationOptions
+            self.savedPresentationOptions = nil
+        }
         let closed = window
         window = nil
         closed?.delegate = nil
         delegate = nil
         // Tear the SwiftUI tree down so the surface view detaches.
         Task { @MainActor in
-            closed?.contentViewController = nil
+            closed?.contentView = nil
         }
         let callback = onClosed
         onClosed = nil
@@ -547,15 +569,17 @@ final class VideoPlayerFullscreen {
 @MainActor
 private final class VideoPlayerFullscreenWindowDelegate: NSObject, NSWindowDelegate {
     var onWillClose: (@MainActor () -> Void)?
-    var onDidExitFullScreen: (@MainActor () -> Void)?
 
     func windowWillClose(_ notification: Notification) {
         onWillClose?()
     }
+}
 
-    func windowDidExitFullScreen(_ notification: Notification) {
-        onDidExitFullScreen?()
-    }
+/// Borderless windows cannot become key by default; the full-screen player
+/// must, for Esc and the controls.
+private final class VideoPlayerFullscreenWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 
 private struct VideoPlayerFullscreenRoot: View {
