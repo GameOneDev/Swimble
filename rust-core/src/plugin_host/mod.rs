@@ -66,6 +66,41 @@ use std::time::Duration;
 /// tokio worker (the uniffi surface runs them on a helper thread).
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Longest `deactivate` waits for a running `mumble_hasUpdate` /
+/// `mumble_getUpdateDownloadURL` call of the same plugin before
+/// `mumble_shutdown` (update checks run off plugin-main, as in Mumble).
+pub const UPDATE_CHECK_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+/// Keys of plugins with an update check in flight (see `plugin_ffi`). One
+/// check per plugin at a time, so a plugin that blocks forever costs one
+/// thread, not one per check, and is never re-entered by a second check.
+static UPDATE_CHECKS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Claim the update-check slot of `key`; `None` if a check is still running.
+/// The slot is released when the guard drops (also on panic).
+pub fn claim_update_check(key: &str) -> Option<UpdateCheckGuard> {
+    UPDATE_CHECKS
+        .lock()
+        .insert(key.to_string())
+        .then(|| UpdateCheckGuard(key.to_string()))
+}
+
+/// Whether an update check of `key` is in flight.
+pub fn update_check_running(key: &str) -> bool {
+    UPDATE_CHECKS.lock().contains(key)
+}
+
+/// See [`claim_update_check`].
+#[derive(Debug)]
+pub struct UpdateCheckGuard(String);
+
+impl Drop for UpdateCheckGuard {
+    fn drop(&mut self) {
+        UPDATE_CHECKS.lock().remove(&self.0);
+    }
+}
+
 /// Period of the tick that turns [`EventSink::post_rt`] events into drains.
 pub const RT_EVENT_TICK: Duration = Duration::from_millis(10);
 
@@ -1083,6 +1118,12 @@ impl PluginManager {
             return Err(HostError::InvalidPluginId);
         }
         plugin.set_state(PluginState::ShuttingDown);
+        // An update check re-checks the state before each call; wait
+        // (bounded) for a call already in progress to return.
+        let waited = std::time::Instant::now();
+        while update_check_running(&plugin.key) && waited.elapsed() < UPDATE_CHECK_SHUTDOWN_WAIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // No audio hook may run during or after mumble_shutdown.
         audio_hooks::quiesce(id);
         positional::stop(&plugin);

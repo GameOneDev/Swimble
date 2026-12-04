@@ -8,7 +8,10 @@ import AppKit
 /// and the safe-mode banner.
 struct PluginSettingsPane: View {
     @Bindable var store: MumbleStore
+    @AppStorage(PluginUpdateController.checkAtLaunchKey) private var checkUpdatesAtLaunch = true
+    @AppStorage(PluginUpdateController.autoInstallKey) private var installUpdatesAutomatically = false
     private var center: PluginCenter { PluginCenter.shared }
+    private var updates: PluginUpdateController { PluginUpdateController.shared }
 
     var body: some View {
         ScrollView {
@@ -48,6 +51,8 @@ struct PluginSettingsPane: View {
                     PluginRowCard(store: store, info: info)
                 }
 
+                updatesCard
+
                 if !center.foundInMumble.isEmpty {
                     SettingsCard {
                         SettingsSectionHeader("Found in Mumble", systemImage: "folder",
@@ -66,6 +71,37 @@ struct PluginSettingsPane: View {
                 }
             }
             .padding(24)
+        }
+    }
+
+    /// Mumble's "check for plugin updates" and "automatically download and
+    /// install plugin updates" options, plus a manual check.
+    private var updatesCard: some View {
+        SettingsCard {
+            SettingsSectionHeader("Updates", systemImage: "arrow.down.circle",
+                                  subtitle: "Running plugins that offer updates are asked whether a newer version exists. Updates are downloaded over https only, must be trusted again and take effect after a restart.")
+            SettingsToggleRow("Check for plugin updates at launch", isOn: $checkUpdatesAtLaunch)
+            SettingsToggleRow("Install plugin updates automatically", subtitle: "Download and install updates without asking first.",
+                              isOn: $installUpdatesAutomatically)
+            HStack(spacing: 10) {
+                Button("Check Now") { updates.checkNow(userInitiated: true, origin: .settings) }
+                    .disabled(updates.isBusy || !center.isBootstrapped)
+                if updates.checking || updates.phase == .installing { ProgressView().controlSize(.small) }
+                if !updates.status.isEmpty {
+                    Text(updates.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                Spacer(minLength: 0)
+            }
+            // Automatic installs show no sheet until they finish: show progress here.
+            if updates.phase == .installing && updates.presentedOrigin == nil {
+                ForEach(updates.items) { item in
+                    HStack {
+                        Text(item.update.name).font(.caption)
+                        Spacer()
+                        Text(PluginUpdateController.stateText(item.state)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
     }
 
@@ -93,6 +129,7 @@ private struct PluginRowCard: View {
     @State private var confirmRemove = false
     @State private var busy = false
     private var center: PluginCenter { PluginCenter.shared }
+    private var updates: PluginUpdateController { PluginUpdateController.shared }
 
     private var needsTrust: Bool { info.enabled && !info.loaded && !info.trusted }
     /// Enabled and trusted but not running (safe mode, or a failed load):
@@ -114,6 +151,7 @@ private struct PluginRowCard: View {
                         if let version = info.version { Text(version).font(.caption).foregroundStyle(.secondary) }
                         badge(PluginKindText.title(info.kind))
                         if info.foundInMumble { badge("Mumble folder") }
+                        if updates.hasUpdate(info.key) { updateBadge }
                     }
                     if let description = info.description, !description.isEmpty {
                         Text(description).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -129,6 +167,15 @@ private struct PluginRowCard: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .disabled(busy || !center.isAvailable)
+            }
+
+            if updates.hasUpdate(info.key) {
+                HStack {
+                    Text("A newer version of \(info.name) is available.").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Update") { updates.updatePlugin(info.key, origin: .settings) }
+                        .disabled(updates.isBusy || !center.isAvailable)
+                }
             }
 
             if let error = info.error {
@@ -224,6 +271,15 @@ private struct PluginRowCard: View {
     private var signingText: String {
         if let signing = info.signing { return "Signed by \(signing)" }
         return info.loaded || info.sha256 != nil ? "Not signed or signature not verified" : "Not loaded"
+    }
+
+    private var updateBadge: some View {
+        Text("Update available")
+            .font(.caption2.bold())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.accentColor, in: Capsule())
     }
 
     private func badge(_ text: String) -> some View {

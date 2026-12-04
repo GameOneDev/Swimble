@@ -162,7 +162,7 @@ So that stock plugins keep working, each plugin has a **binding**.
 
 Each item below was checked against the host code.
 
-1. **All callbacks run on `swimble-plugin-main`.** Every call into a plugin happens on one dedicated host thread: lifecycle, every Mumble callback including `onServerConnected`/`onServerDisconnected`/`onServerSynchronized`, extension events, `on_detach`. This thread plays the role of Mumble's Qt main thread, but it is **not** the macOS main thread.
+1. **All callbacks run on `swimble-plugin-main`.** Every call into a plugin happens on one dedicated host thread: lifecycle, every Mumble callback including `onServerConnected`/`onServerDisconnected`/`onServerSynchronized`, extension events, `on_detach`. The only exception is the update check (`mumble_hasUpdate`/`mumble_getUpdateDownloadURL`, see deviation 5). This thread plays the role of Mumble's Qt main thread, but it is **not** the macOS main thread.
    - Do not touch AppKit from callbacks.
    - Do not block: one slow plugin delays callbacks for every plugin.
    - Lifecycle callbacks are delivered asynchronously after the network event. On teardown a connection waits **at most 1 s** for its `onServerDisconnected` to be delivered, then retires the id.
@@ -177,7 +177,16 @@ Each item below was checked against the host code.
    - Keys come from a monitor on Swimble's own windows. Nothing is observed while another app is active.
    - Codes are `MUMBLE_KC_*` derived the way Qt on macOS reports them: Command → `CONTROL`, Control → `META`. Keys without a Mumble code are not delivered.
    - Prefer `swimble.shortcuts` in Swimble.
-5. **The update check is not called.** Swimble resolves `mumble_hasUpdate` and `mumble_getUpdateDownloadURL`, but currently **never calls them**. The plan was to call them after init, not at startup as Mumble does; that is not implemented. A bundle's `<swimble><update url>` is recorded but not fetched either. Users update by installing the new bundle (see the [security model](#be-honest-with-your-users-plugins-are-not-sandboxed)).
+5. **The update check runs only for running plugins.** Like Mumble, Swimble calls `mumble_hasUpdate` and, when it returns `true`, `mumble_getUpdateDownloadURL`, then offers to download and install the update. The differences:
+   - **When.** Once at launch, after the plugins loaded (Settings ▸ Plugins ▸ "Check for plugin updates at launch", on by default; never in safe mode), and on demand (Plugins ▸ Check for Plugin Updates…, or Check Now in Settings).
+   - **Which plugins.** Only modern plugins that are enabled and loaded, export both functions, and were installed by Swimble from a `.mumble_plugin` bundle (libraries added by path or found in Mumble's folders cannot be replaced in place, so they are not asked). Mumble also asks plugins that are not enabled; Swimble never `dlopen`s a disabled or untrusted library, so it cannot.
+   - **Threading.** As in Mumble, the two functions are called on a background thread, **not** on `swimble-plugin-main`, so they may run at the same time as your other callbacks (the one exception to deviation 1). There is a **10 s deadline** for the whole check; a plugin that has not answered by then is skipped. At most one check per plugin runs at a time: while an earlier call is still blocked, the plugin is not asked again. Neither function is called once shutdown has begun, and `mumble_shutdown` waits up to 2 s for a call in progress. Answer quickly; a network check inside `mumble_hasUpdate` is allowed but counts against the deadline.
+   - **The URL must be `https://`** (at most 2048 bytes, with a host). Other URLs are ignored. Redirects must stay on `https://`, the server must answer HTTP 200 and the download may be at most 512 MB.
+   - **The download must be a newer `.mumble_plugin` of the same plugin.** Its `manifest.xml` must have the same `<name>` as the installed bundle and a `<version>` newer than the installed one; bare libraries, other plugins, and the same or an older version are refused. Unlike a dropped file, an update is **not** validation-loaded: no code from the download runs before the user trusts it.
+   - **Trust and restart.** The new library has a new hash, so the user confirms the trust sheet again before it runs (also at the next launch, if Swimble was quit first), and the old image stays mapped until Swimble restarts (see [the security model](#be-honest-with-your-users-plugins-are-not-sandboxed)).
+   - **Dialog.** The user picks the updates to install (all are checked by default). "Install plugin updates automatically" (off by default) skips the dialog, like Mumble's "automatically download and install plugin updates".
+
+   A bundle's `<swimble><update url>` is recorded but not fetched.
 6. **Per-plugin switches.** Users can turn off positional audio (`deactivateFeatures(POSITIONAL)`), audio hooks, keyboard and the extension, per plugin.
 7. **Multi-window binding**, described [above](#multi-window-model-boundconnection). Mumble has only one connection.
 8. **`sendData` data ids must be UTF-8** (else `MUMBLE_EC_GENERIC_ERROR`). Like Mumble, `sendData` is never refused locally for rate reasons. It is counted against Swimble's estimate of the shared Murmur budget, which `swimble.net` uses.
@@ -662,7 +671,7 @@ A `.mumble_plugin` is a zip holding `manifest.xml` plus files. Mumble reads `<bu
 | `<component id os? arch? sha256 href?>path</component>` | An extra file for Swimble only. Every component present in the zip is SHA-256 verified; a mismatch installs nothing. A component for this platform (`os` = this OS or `any`, `arch` = native, `universal` or `any`) that is missing from the zip is an error, unless it has an `href`. Swimble does **not** download `href` components: your plugin fetches them itself. Find the files under `bundle_dir` (`core->get_info`). |
 | `<permission>name</permission>` | Capability names from the [table](#capabilities). Shown on the trust sheet **before the first enable**, and pre-selected there. After each attach, the list is refreshed from `requested_caps`. |
 | `<service min="N">name</service>` | Services you need. Currently recorded only (informational); not enforced at install. |
-| `<update url>` | Recorded only; Swimble does not poll it yet (see deviation 5). |
+| `<update url>` | Recorded only; Swimble does not poll it. Updates come from `mumble_getUpdateDownloadURL` (see deviation 5). |
 
 Paths are relative and must not escape the bundle. Mumble's installer extracts **only** the library named in `<assets>`, so `<swimble>` components and other files never reach stock Mumble. Swimble extracts every file.
 

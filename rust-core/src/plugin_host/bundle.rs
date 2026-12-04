@@ -577,8 +577,88 @@ fn version_string(v: MumbleVersion) -> String {
     format!("{}.{}.{}", v.major, v.minor, v.patch)
 }
 
-/// Install a bundle or plain library into `plugins_dir` (see module docs).
+/// A bundle or plain library extracted and validated by [`stage`] but not
+/// yet moved into place. Dropping it deletes the staging directory, so a
+/// rejected install leaves nothing behind.
+#[derive(Debug)]
+pub struct Staged {
+    staging: tempfile::TempDir,
+    manifest: Option<Manifest>,
+    lib_rel: String,
+    info: super::loader::ProbeInfo,
+    slug: String,
+    version: String,
+    probed_version: Option<String>,
+    bundle: bool,
+    final_dir: PathBuf,
+    /// Whether the library was validation-loaded ([`stage`]); `false` for
+    /// [`stage_update`], which never runs the downloaded code.
+    probed: bool,
+}
+
+impl Staged {
+    /// Version the install is committed under (`<slug>/<version>/`).
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Whether the library was validation-loaded (see [`stage_update`]).
+    pub fn probed(&self) -> bool {
+        self.probed
+    }
+
+    /// `<plugins_dir>/<slug>/<version>/` the files will be committed to.
+    pub fn final_dir(&self) -> &Path {
+        &self.final_dir
+    }
+
+    /// `<plugins_dir>/<slug>/` (the install folder shared by all versions).
+    pub fn slug_dir(&self) -> Option<&Path> {
+        self.final_dir.parent()
+    }
+
+    /// Library path after [`commit`].
+    pub fn lib_path(&self) -> PathBuf {
+        self.final_dir.join(&self.lib_rel)
+    }
+
+    /// Record key the committed install will get.
+    pub fn record_key(&self) -> String {
+        records::plugin_key_for_path(&self.lib_path())
+    }
+
+    /// Name the plugin reports (probed), else the manifest `<name>`.
+    pub fn display_name(&self) -> Option<String> {
+        Some(self.info.name.clone())
+            .filter(|n| !n.is_empty())
+            .or_else(|| self.manifest.as_ref().and_then(|m| m.name.clone()))
+    }
+}
+
+/// Install a bundle or plain library into `plugins_dir` (see module docs):
+/// [`stage`] then [`commit`].
 pub fn install(source: &Path, plugins_dir: &Path) -> Result<Installed, HostError> {
+    commit(stage(source, plugins_dir)?)
+}
+
+/// Extract (or copy), verify and validation-load `source` in a staging
+/// directory inside `plugins_dir`, and pick its `<slug>/<version>/`
+/// destination. Nothing outside the staging directory is changed.
+pub fn stage(source: &Path, plugins_dir: &Path) -> Result<Staged, HostError> {
+    stage_inner(source, plugins_dir, true)
+}
+
+/// Like [`stage`], for a downloaded plugin update: the library is **not**
+/// loaded (its code must not run before the user trusts the new hash), so
+/// only `.mumble_plugin` bundles whose manifest names the plugin
+/// (`<name>`) and its `<version>` are accepted; the identity and the
+/// `<slug>/<version>/` destination come from the manifest alone. Mach-O
+/// architectures are still checked (headers only).
+pub fn stage_update(source: &Path, plugins_dir: &Path) -> Result<Staged, HostError> {
+    stage_inner(source, plugins_dir, false)
+}
+
+fn stage_inner(source: &Path, plugins_dir: &Path, probe: bool) -> Result<Staged, HostError> {
     let meta = std::fs::metadata(source).map_err(|e| io_err(source, e))?;
     if !meta.is_file() {
         return Err(invalid(format!("{} is not a file", source.display())));
@@ -592,6 +672,11 @@ pub fn install(source: &Path, plugins_dir: &Path) -> Result<Installed, HostError
     let arch = native_arch();
 
     let bundle = is_zip(source)?;
+    if !probe && !bundle {
+        return Err(invalid(
+            "plugin updates must be .mumble_plugin bundles (a plain library cannot be checked without loading it)",
+        ));
+    }
     let (manifest, lib_rel) = if bundle {
         let files = extract_zip(source, staging.path(), MAX_BUNDLE_BYTES)?;
         let manifest_path = staging.path().join("manifest.xml");
@@ -663,9 +748,38 @@ pub fn install(source: &Path, plugins_dir: &Path) -> Result<Installed, HostError
         (None, name)
     };
 
-    // Validation load (no mumble_init).
     let staged_lib = staging.path().join(&lib_rel);
-    let (_lib, _syms, info) = super::loader::probe(&staged_lib)?;
+    let info = if probe {
+        // Validation load (no mumble_init).
+        let (_lib, _syms, info) = super::loader::probe(&staged_lib)?;
+        info
+    } else {
+        let m = manifest.as_ref();
+        let name = m
+            .and_then(|m| m.name.as_deref())
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        let has_version = m
+            .and_then(|m| m.version.as_deref())
+            .and_then(sanitize_version)
+            .is_some();
+        let (Some(name), true) = (name, has_version) else {
+            return Err(invalid(
+                "plugin updates must be bundles whose manifest.xml has a <name> and a <version>",
+            ));
+        };
+        super::loader::check_architecture(&staged_lib)?;
+        super::loader::ProbeInfo {
+            kind: None,
+            name: name.to_string(),
+            version: None,
+            author: None,
+            description: None,
+            api_version: None,
+            features: 0,
+            has_update_check: false,
+        }
+    };
 
     let stem = Path::new(&lib_rel)
         .file_stem()
@@ -703,6 +817,41 @@ pub fn install(source: &Path, plugins_dir: &Path) -> Result<Installed, HostError
     std::fs::write(&owner_path, &identity).map_err(|e| io_err(&owner_path, e))?;
 
     let final_dir = plugins_dir.join(&slug).join(&version);
+    Ok(Staged {
+        staging,
+        manifest,
+        lib_rel,
+        info,
+        slug,
+        version,
+        probed_version,
+        bundle,
+        final_dir,
+        probed: probe,
+    })
+}
+
+/// Move a [`Staged`] install into place (replacing an older copy of the same
+/// `<slug>/<version>/`) and build its record.
+pub fn commit(staged: Staged) -> Result<Installed, HostError> {
+    let Staged {
+        staging,
+        manifest,
+        lib_rel,
+        info,
+        slug,
+        version,
+        probed_version,
+        bundle,
+        final_dir,
+        probed: _,
+    } = staged;
+    let plugins_dir = final_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| invalid("bad install directory"))?
+        .to_path_buf();
+    let plugins_dir = plugins_dir.as_path();
     let staging_path = staging.keep();
     if let Err(e) = commit_dir(&staging_path, &final_dir, plugins_dir) {
         let _ = std::fs::remove_dir_all(&staging_path);

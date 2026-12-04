@@ -107,6 +107,7 @@ public struct SettingsView: View {
         .toolbar(removing: .sidebarToggle)
         .background(RemoveSettingsToolbar())
         .pluginTrustSheet(origin: .settings)
+        .pluginUpdateSheet(origin: .settings)
         .frame(minWidth: 840, idealWidth: 900, minHeight: 620, idealHeight: 680)
         .modifier(AudioPreviewLifecycle(store: store, tab: store.selectedSettingsTab))
         .onDisappear {

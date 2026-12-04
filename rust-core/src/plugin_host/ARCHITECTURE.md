@@ -45,8 +45,12 @@ new `plugin_ffi` surface.
 * **plugin-main** (`dispatcher::plugin_main()`, thread `swimble-plugin-main`)
   plays the role of Mumble's Qt main thread. *Every* call into a plugin
   happens here: enable/disable sequences, all Mumble callbacks, extension
-  events, `on_detach`. Exceptions: audio hooks (audio thread) and capture
-  sinks (capture threads), both documented in their modules.
+  events, `on_detach`. Exceptions: audio hooks (audio thread), capture
+  sinks (capture threads), both documented in their modules, and the update
+  check (`mumble_hasUpdate`/`mumble_getUpdateDownloadURL`, one short-lived
+  thread per plugin as in Mumble; at most one per plugin at a time, never
+  after shutdown began, and `deactivate` waits up to 2 s for a call in
+  progress; see `plugin_ffi::check_updates_with`).
 * **Mumble API calls** from plugins: on plugin-main they run inline
   (re-entrancy from callbacks works); from other threads they go through
   `call_api` and wait at most 800 ms (`MUMBLE_EC_API_REQUEST_TIMEOUT`). Use

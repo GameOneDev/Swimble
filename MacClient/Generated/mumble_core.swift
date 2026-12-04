@@ -1710,6 +1710,18 @@ public protocol PluginManagerFfiProtocol: AnyObject, Sendable {
     func chatCommands()  -> [ChatCommand]
 
     /**
+     * Ask every loaded modern plugin that exports both update functions whether it has an update.
+     *
+     * Like Mumble, `mumble_hasUpdate` and `mumble_getUpdateDownloadURL`
+     * are called off the main thread: each plugin on its own short-lived
+     * thread (they may block, e.g. on an HTTPS check). Plugins that have not
+     * answered within 10 seconds count as "no update". Only
+     * active plugins are asked; invalid URLs are dropped (and logged). The
+     * result is sorted by name.
+     */
+    func checkForUpdates() async  -> [PluginUpdate]
+
+    /**
      * Shut a plugin down (it stays mapped; re-enable gets a new id).
      */
     func disable(key: String) async throws
@@ -1741,6 +1753,18 @@ public protocol PluginManagerFfiProtocol: AnyObject, Sendable {
      * folder is deleted.
      */
     func install(path: String) async throws  -> PluginInfo
+
+    /**
+     * Install a downloaded update for plugin `key`. Fails with PluginError::InvalidArgument if the
+     * bundle/library at `path` is not an update of that same plugin (different record key / install slug).
+     *
+     * The download is extracted and validated in a staging folder first; a
+     * rejected download leaves nothing installed. An accepted one goes
+     * through the same path as `install` (settings, grants and trust
+     * decision kept; the new hash needs trusting again; re-enabled if it
+     * was enabled; the old version's folder deleted).
+     */
+    func installUpdate(key: String, path: String) async throws  -> PluginInfo
 
     /**
      * Every known plugin (records plus anything loaded without a record).
@@ -2040,6 +2064,33 @@ open func chatCommands() -> [ChatCommand]  {
 }
 
     /**
+     * Ask every loaded modern plugin that exports both update functions whether it has an update.
+     *
+     * Like Mumble, `mumble_hasUpdate` and `mumble_getUpdateDownloadURL`
+     * are called off the main thread: each plugin on its own short-lived
+     * thread (they may block, e.g. on an HTTPS check). Plugins that have not
+     * answered within 10 seconds count as "no update". Only
+     * active plugins are asked; invalid URLs are dropped (and logged). The
+     * result is sorted by name.
+     */
+open func checkForUpdates()async  -> [PluginUpdate]  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mumble_core_fn_method_pluginmanagerffi_check_for_updates(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_mumble_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_mumble_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_mumble_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypePluginUpdate.lift,
+            errorHandler: nil
+
+        )
+}
+
+    /**
      * Shut a plugin down (it stays mapped; re-enable gets a new id).
      */
 open func disable(key: String)async throws   {
@@ -2111,6 +2162,32 @@ open func install(path: String)async throws  -> PluginInfo  {
             rustFutureFunc: {
                 uniffi_mumble_core_fn_method_pluginmanagerffi_install(
                         self.uniffiCloneHandle(),FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_mumble_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_mumble_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_mumble_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePluginInfo_lift,
+            errorHandler: FfiConverterTypePluginError_lift
+        )
+}
+
+    /**
+     * Install a downloaded update for plugin `key`. Fails with PluginError::InvalidArgument if the
+     * bundle/library at `path` is not an update of that same plugin (different record key / install slug).
+     *
+     * The download is extracted and validated in a staging folder first; a
+     * rejected download leaves nothing installed. An accepted one goes
+     * through the same path as `install` (settings, grants and trust
+     * decision kept; the new hash needs trusting again; re-enabled if it
+     * was enabled; the old version's folder deleted).
+     */
+open func installUpdate(key: String, path: String)async throws  -> PluginInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_mumble_core_fn_method_pluginmanagerffi_install_update(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(key),FfiConverterString.lower(path)
                 )
             },
             pollFunc: ffi_mumble_core_rust_future_poll_rust_buffer,
@@ -4802,6 +4879,97 @@ public func FfiConverterTypePluginInfo_lower(_ value: PluginInfo) -> RustBuffer 
 }
 
 
+/**
+ * A plugin that reported an update (`mumble_hasUpdate` returned true).
+ */
+public struct PluginUpdate: Equatable, Hashable {
+    /**
+     * Plugin record key (pass it to `install_update`).
+     */
+    public var key: String
+    /**
+     * Display name.
+     */
+    public var name: String
+    /**
+     * Installed version, if known.
+     */
+    public var currentVersion: String?
+    /**
+     * `mumble_getUpdateDownloadURL`, validated: `https://` only, at most 2048
+     * bytes, with a host.
+     */
+    public var downloadUrl: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Plugin record key (pass it to `install_update`).
+         */key: String,
+        /**
+         * Display name.
+         */name: String,
+        /**
+         * Installed version, if known.
+         */currentVersion: String?,
+        /**
+         * `mumble_getUpdateDownloadURL`, validated: `https://` only, at most 2048
+         * bytes, with a host.
+         */downloadUrl: String) {
+        self.key = key
+        self.name = name
+        self.currentVersion = currentVersion
+        self.downloadUrl = downloadUrl
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PluginUpdate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePluginUpdate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PluginUpdate {
+        return
+            try PluginUpdate(
+                key: FfiConverterString.read(from: &buf),
+                name: FfiConverterString.read(from: &buf),
+                currentVersion: FfiConverterOptionString.read(from: &buf),
+                downloadUrl: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PluginUpdate, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.key, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.currentVersion, into: &buf)
+        FfiConverterString.write(value.downloadUrl, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginUpdate_lift(_ buf: RustBuffer) throws -> PluginUpdate {
+    return try FfiConverterTypePluginUpdate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePluginUpdate_lower(_ value: PluginUpdate) -> RustBuffer {
+    return FfiConverterTypePluginUpdate.lower(value)
+}
+
+
 public struct RegisteredUser: Equatable, Hashable {
     public var userId: UInt32
     public var name: String
@@ -7098,6 +7266,31 @@ fileprivate struct FfiConverterSequenceTypePluginInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypePluginUpdate: FfiConverterRustBuffer {
+    typealias SwiftType = [PluginUpdate]
+
+    public static func write(_ value: [PluginUpdate], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePluginUpdate.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PluginUpdate] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PluginUpdate]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePluginUpdate.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeRegisteredUser: FfiConverterRustBuffer {
     typealias SwiftType = [RegisteredUser]
 
@@ -7571,6 +7764,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mumble_core_checksum_method_pluginmanagerffi_chat_commands() != 56656) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_check_for_updates() != 47163) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mumble_core_checksum_method_pluginmanagerffi_disable() != 35582) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7581,6 +7777,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mumble_core_checksum_method_pluginmanagerffi_install() != 35066) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_pluginmanagerffi_install_update() != 34143) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mumble_core_checksum_method_pluginmanagerffi_list_plugins() != 52293) {

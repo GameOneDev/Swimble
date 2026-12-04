@@ -23,12 +23,15 @@ use crate::plugin_host::connections::ConnId;
 use crate::plugin_host::events::HostEvent;
 use crate::plugin_host::ext::abi::{caps_to_names, names_to_caps};
 use crate::plugin_host::ext::services;
-use crate::plugin_host::loader::PluginKind;
+use crate::plugin_host::loader::{self, PluginKind};
 use crate::plugin_host::records::PluginRecord;
-use crate::plugin_host::{bundle, keycodes, manager, HostError, LegacyEntry, LoadedPlugin};
+use crate::plugin_host::{
+    bundle, keycodes, manager, HostError, LegacyEntry, LoadedPlugin, PluginState,
+};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Last enable failure per plugin key (shown as `PluginInfo.error`).
 static LOAD_ERRORS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -204,6 +207,20 @@ pub struct ChatCommand {
 pub struct UiTree {
     pub slot: String,
     pub json: String,
+}
+
+/// A plugin that reported an update (`mumble_hasUpdate` returned true).
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct PluginUpdate {
+    /// Plugin record key (pass it to `install_update`).
+    pub key: String,
+    /// Display name.
+    pub name: String,
+    /// Installed version, if known.
+    pub current_version: Option<String>,
+    /// `mumble_getUpdateDownloadURL`, validated: `https://` only, at most 2048
+    /// bytes, with a host.
+    pub download_url: String,
 }
 
 /// Errors returned to Swift.
@@ -536,6 +553,49 @@ impl PluginManagerFfi {
             let dir = bundle::default_plugins_dir()
                 .ok_or_else(|| PluginError::Io("no data directory".into()))?;
             install_into(std::path::Path::new(&path), &dir)
+        })
+        .await
+    }
+
+    /// Ask every loaded modern plugin that exports both update functions whether it has an update.
+    ///
+    /// Like Mumble, `mumble_hasUpdate` and `mumble_getUpdateDownloadURL`
+    /// are called off the main thread: each plugin on its own short-lived
+    /// thread (they may block, e.g. on an HTTPS check). Plugins that have not
+    /// answered within 10 seconds count as "no update". Only
+    /// active plugins are asked; invalid URLs are dropped (and logged). The
+    /// result is sorted by name.
+    pub async fn check_for_updates(&self) -> Vec<PluginUpdate> {
+        off_thread(|| {
+            Ok(check_updates_with(
+                update_candidates(),
+                UPDATE_CHECK_DEADLINE,
+            ))
+        })
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("[plugins] update check failed: {e}");
+            Vec::new()
+        })
+    }
+
+    /// Install a downloaded update for plugin `key`. Fails with PluginError::InvalidArgument if the
+    /// bundle/library at `path` is not an update of that same plugin (different record key / install slug).
+    ///
+    /// The download is extracted and validated in a staging folder first; a
+    /// rejected download leaves nothing installed. An accepted one goes
+    /// through the same path as `install` (settings, grants and trust
+    /// decision kept; the new hash needs trusting again; re-enabled if it
+    /// was enabled; the old version's folder deleted).
+    pub async fn install_update(
+        &self,
+        key: String,
+        path: String,
+    ) -> Result<PluginInfo, PluginError> {
+        off_thread(move || {
+            let dir = bundle::default_plugins_dir()
+                .ok_or_else(|| PluginError::Io("no data directory".into()))?;
+            install_update_into(&key, std::path::Path::new(&path), &dir)
         })
         .await
     }
@@ -915,20 +975,99 @@ fn install_into(
     source: &std::path::Path,
     plugins_dir: &std::path::Path,
 ) -> Result<PluginInfo, PluginError> {
-    let m = manager();
-    let installed = bundle::install(source, plugins_dir)?;
-    let mut rec = installed.record;
-    let new_slug = installed.dir.parent().map(|p| p.to_path_buf());
-    let previous = m.with_records(|s| {
+    install_staged(bundle::stage(source, plugins_dir)?, plugins_dir)
+}
+
+/// The record a staged install would update in place: same record key, or
+/// same `<slug>/` install folder. `None` = it installs as a new plugin.
+fn previous_record(
+    staged: &bundle::Staged,
+    plugins_dir: &std::path::Path,
+) -> Result<Option<PluginRecord>, PluginError> {
+    let key = staged.record_key();
+    // `slug_dir` canonicalizes the record's folder; compare like with like.
+    let new_slug = staged
+        .slug_dir()
+        .and_then(|d| d.file_name())
+        .and_then(|slug| {
+            std::fs::canonicalize(plugins_dir)
+                .ok()
+                .map(|p| p.join(slug))
+        });
+    Ok(manager().with_records(|s| {
         s.records()
             .iter()
-            .find(|r| {
-                r.key == rec.key || (new_slug.is_some() && slug_dir(r, plugins_dir) == new_slug)
-            })
+            .find(|r| r.key == key || (new_slug.is_some() && slug_dir(r, plugins_dir) == new_slug))
             .cloned()
-    })?;
+    })?)
+}
+
+/// See [`PluginManagerFfi::install_update`]: stage the download, refuse it
+/// unless it would update `key` in place, then install it like `install`.
+fn install_update_into(
+    key: &str,
+    source: &std::path::Path,
+    plugins_dir: &std::path::Path,
+) -> Result<PluginInfo, PluginError> {
+    let current = manager()
+        .with_records(|s| s.get(key).cloned())?
+        .ok_or_else(|| PluginError::NotFound(key.to_string()))?;
+    // Never loads the download: its code must not run before the user
+    // trusts the new hash (see `bundle::stage_update`).
+    let staged = bundle::stage_update(source, plugins_dir)?;
+    let target = previous_record(&staged, plugins_dir)?;
+    if target.as_ref().map(|r| r.key.as_str()) != Some(key) {
+        let name = current.name.clone().unwrap_or_else(|| key.to_string());
+        eprintln!(
+            "[plugins] rejected update for {key}: {} would install as {}",
+            source.display(),
+            target.map_or_else(|| "a new plugin".to_string(), |r| r.key)
+        );
+        // Dropping `staged` deletes the staging directory.
+        return Err(PluginError::InvalidArgument(format!(
+            "the download is not an update of {name}"
+        )));
+    }
+    // A plugin that keeps answering "update" for the version it already
+    // runs (or offers an older one) must not replace its own loaded files.
+    let installed = current
+        .bundle_version
+        .as_deref()
+        .or(current.version.as_deref());
+    if let Some(installed) = installed {
+        if compare_versions(staged.version(), installed) != std::cmp::Ordering::Greater {
+            let name = current.name.clone().unwrap_or_else(|| key.to_string());
+            return Err(PluginError::InvalidArgument(format!(
+                "the download ({}) is not newer than the installed {name} {installed}",
+                staged.version()
+            )));
+        }
+    }
+    install_staged(staged, plugins_dir)
+}
+
+/// Commit a staged install and update/insert its record (see
+/// [`PluginManagerFfi::install`]).
+fn install_staged(
+    staged: bundle::Staged,
+    plugins_dir: &std::path::Path,
+) -> Result<PluginInfo, PluginError> {
+    let m = manager();
+    let previous = previous_record(&staged, plugins_dir)?;
+    let probed = staged.probed();
+    let installed = bundle::commit(staged)?;
+    let mut rec = installed.record;
     let mut reenable = false;
     if let Some(old) = &previous {
+        if !probed {
+            // Not loaded yet (update): keep what the old version reported
+            // until the next enable refreshes it.
+            rec.author = rec.author.take().or_else(|| old.author.clone());
+            rec.description = rec.description.take().or_else(|| old.description.clone());
+            if old.name.is_some() {
+                rec.name = old.name.clone();
+            }
+        }
         // Keep the user's decisions; the new hash still has to be trusted.
         rec.key = old.key.clone();
         rec.enabled = old.enabled;
@@ -975,6 +1114,264 @@ fn install_into(
     Ok(record_to_info(&rec, loaded.as_ref()))
 }
 
+// ---------------------------------------------------------------------------
+// Plugin update check (Mumble's mumble_hasUpdate / mumble_getUpdateDownloadURL)
+// ---------------------------------------------------------------------------
+
+/// Overall time limit of [`PluginManagerFfi::check_for_updates`].
+const UPDATE_CHECK_DEADLINE: Duration = Duration::from_secs(10);
+/// Longest accepted update download URL.
+pub const MAX_UPDATE_URL_BYTES: usize = 2048;
+
+/// A plugin to ask for updates.
+struct UpdateCandidate {
+    key: String,
+    name: String,
+    current_version: Option<String>,
+    plugin: Arc<crate::plugin_host::LoadedPlugin>,
+}
+
+/// Active modern plugins exporting both update functions.
+fn update_candidates() -> Vec<UpdateCandidate> {
+    update_candidates_in(bundle::default_plugins_dir())
+}
+
+/// [`update_candidates`] for plugins installed under `plugins_dir`.
+fn update_candidates_in(plugins_dir: Option<std::path::PathBuf>) -> Vec<UpdateCandidate> {
+    let m = manager();
+    m.plugins()
+        .into_iter()
+        .filter(|p| p.state() == PluginState::Active)
+        .filter(|p| p.symbols.kind().is_some())
+        .filter(|p| p.symbols.has_update.is_some() && p.symbols.get_update_download_url.is_some())
+        .filter_map(|p| {
+            let rec = m.with_records(|s| s.get(&p.key).cloned()).ok().flatten();
+            // Only bundles Swimble installed can be updated in place
+            // (`install_update` refuses everything else), so don't offer
+            // updates for libraries added by path or found in Mumble.
+            let dir = plugins_dir.as_deref()?;
+            let r = rec.as_ref()?;
+            r.bundle_slug.as_ref()?;
+            bundle::installed_dir(r, dir)?;
+            let name = Some(p.name.clone())
+                .filter(|n| !n.is_empty())
+                .or_else(|| rec.as_ref().and_then(|r| r.name.clone()))
+                .unwrap_or_else(|| p.key.clone());
+            Some(UpdateCandidate {
+                key: p.key.clone(),
+                name,
+                current_version: rec.and_then(|r| r.version),
+                plugin: Arc::clone(&p),
+            })
+        })
+        .collect()
+}
+
+/// Call `mumble_hasUpdate` and, when it returns true,
+/// `mumble_getUpdateDownloadURL` (the string is released through
+/// `mumble_releaseResource` if the plugin asks for it).
+///
+/// The state is re-checked before each call: a plugin that is being shut
+/// down is not called again (`deactivate` waits, bounded, for a call already
+/// in progress, see `UPDATE_CHECK_SHUTDOWN_WAIT`).
+fn query_plugin_update(plugin: &crate::plugin_host::LoadedPlugin) -> Option<String> {
+    let syms = &plugin.symbols;
+    let (has_update, get_url) = (syms.has_update?, syms.get_update_download_url?);
+    let active = || plugin.state() == PluginState::Active;
+    if !active() {
+        return None;
+    }
+    // SAFETY: plugin exports with the documented signatures; the library is
+    // never unloaded.
+    if !unsafe { has_update() } || !active() {
+        return None;
+    }
+    // SAFETY: as above; the wrapper comes from this plugin.
+    Some(unsafe { loader::take_string(syms, get_url()) })
+}
+
+/// Ask every candidate on its own thread and collect the answers that arrive
+/// within `deadline`. A straggler keeps running detached and its answer is
+/// dropped; that is safe because libraries are opened with `RTLD_NODELETE`
+/// and never `dlclose`d, and the thread owns its `Arc<PluginSymbols>`.
+fn check_updates_with(candidates: Vec<UpdateCandidate>, deadline: Duration) -> Vec<PluginUpdate> {
+    let end = Instant::now() + deadline;
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<String>)>();
+    let mut pending = 0usize;
+    let mut answers: Vec<Option<Option<String>>> = vec![None; candidates.len()];
+    for (i, c) in candidates.iter().enumerate() {
+        // One check per plugin at a time: a plugin still blocked in an
+        // earlier check is not called again (and costs no new thread).
+        let Some(guard) = crate::plugin_host::claim_update_check(&c.key) else {
+            eprintln!("[plugins] {}: previous update check still running", c.key);
+            answers[i] = Some(None);
+            continue;
+        };
+        let plugin = Arc::clone(&c.plugin);
+        let tx = tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("swimble-plugin-update-check".into())
+            .spawn(move || {
+                let url = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    query_plugin_update(&plugin)
+                }))
+                .unwrap_or(None);
+                drop(guard);
+                let _ = tx.send((i, url));
+            });
+        match spawned {
+            Ok(_) => pending += 1,
+            Err(e) => {
+                eprintln!("[plugins] cannot check {} for updates: {e}", c.key);
+                answers[i] = Some(None);
+            }
+        }
+    }
+    drop(tx);
+    while pending > 0 {
+        let left = end.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((i, url)) => {
+                answers[i] = Some(url);
+                pending -= 1;
+            }
+            Err(_) => break,
+        }
+    }
+    let mut out = Vec::new();
+    for (c, answer) in candidates.into_iter().zip(answers) {
+        let url = match answer {
+            None => {
+                eprintln!(
+                    "[plugins] {} did not answer the update check in time",
+                    c.key
+                );
+                continue;
+            }
+            Some(None) => continue,
+            Some(Some(url)) => url,
+        };
+        match validate_update_url(&url) {
+            Ok(url) => out.push(PluginUpdate {
+                key: c.key,
+                name: c.name,
+                current_version: c.current_version,
+                download_url: url,
+            }),
+            Err(why) => eprintln!(
+                "[plugins] ignoring update URL of {}: {why} ({:?})",
+                c.key,
+                url.chars().take(200).collect::<String>()
+            ),
+        }
+    }
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    out
+}
+
+/// Compare dotted versions numerically ("1.10.0" > "1.9.2"); a part that
+/// is not a number compares as text, missing parts count as 0.
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = |v: &str| -> Vec<String> {
+        v.trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['.', '-', '+'])
+            .map(str::to_string)
+            .collect()
+    };
+    let (a, b) = (parts(a), parts(b));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (
+            a.get(i).map_or("0", String::as_str),
+            b.get(i).map_or("0", String::as_str),
+        );
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            _ => x.cmp(y),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Accept only `https://<host>[:port][/path][?query][#fragment]` URLs of at
+/// most [`MAX_UPDATE_URL_BYTES`] bytes, without whitespace, control
+/// characters or user info. Returns the trimmed URL.
+fn validate_update_url(raw: &str) -> Result<String, &'static str> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("empty URL");
+    }
+    if url.len() > MAX_UPDATE_URL_BYTES {
+        return Err("URL is too long");
+    }
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '\\'))
+    {
+        return Err("URL contains invalid characters");
+    }
+    let scheme_end = url.find("://").ok_or("not an absolute URL")?;
+    if !url[..scheme_end].eq_ignore_ascii_case("https") {
+        return Err("only https:// URLs are accepted");
+    }
+    let rest = &url[scheme_end + 3..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if authority.contains('@') {
+        return Err("URL must not contain user info");
+    }
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        let close = v6.find(']').ok_or("bad IPv6 host")?;
+        let port = &v6[close + 1..];
+        if !(port.is_empty() || port.strip_prefix(':').is_some_and(valid_port)) {
+            return Err("bad port");
+        }
+        let addr = &v6[..close];
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("bad IPv6 host");
+        }
+        addr
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if port.is_some_and(|p| !valid_port(p)) {
+            return Err("bad port");
+        }
+        let label_ok = |l: &str| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.split('.').all(label_ok) {
+            return Err("URL has no valid host");
+        }
+        host
+    };
+    if host.is_empty() {
+        return Err("URL has no valid host");
+    }
+    Ok(url.to_string())
+}
+
+fn valid_port(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 5
+        && p.bytes().all(|b| b.is_ascii_digit())
+        && p.parse::<u16>().is_ok_and(|n| n > 0)
+}
+
 /// See [`PluginManagerFfi::remove`].
 fn remove_from(key: &str, plugins_dir: Option<&std::path::Path>) -> Result<(), PluginError> {
     let m = manager();
@@ -1001,6 +1398,7 @@ fn remove_from(key: &str, plugins_dir: Option<&std::path::Path>) -> Result<(), P
 mod tests {
     use super::*;
     use crate::plugin_host::loader::fixtures::{build, LIB_EXT};
+    use crate::plugin_host::loader::PluginSymbols;
     use crate::plugin_host::positional;
     use crate::plugin_host::testing::fake_lock;
     use std::io::Write;
@@ -1048,13 +1446,17 @@ mod tests {
     }
 
     fn write_bundle(path: &Path, lib: &Path, version: &str) {
+        write_named_bundle(path, lib, "Update Test", version);
+    }
+
+    fn write_named_bundle(path: &Path, lib: &Path, name: &str, version: &str) {
         let lib_name = format!("libupd.{LIB_EXT}");
         let os = bundle::native_os();
         let xml = format!(
             r#"<?xml version="1.0"?>
 <bundle version="1.0.0">
   <assets><plugin os="{os}" arch="universal">{lib_name}</plugin></assets>
-  <name>Update Test</name>
+  <name>{name}</name>
   <version>{version}</version>
 </bundle>"#
         );
@@ -1310,5 +1712,314 @@ mod tests {
         assert!(!record(&k_bad).enabled);
         manager().set_safe_mode(false);
         manager().disable(&k_good).unwrap();
+    }
+
+    // -- update check ---------------------------------------------------------
+
+    use crate::plugin_host::mumble_ffi::MumbleStringWrapper;
+    use crate::plugin_host::testing::{fake_activation, fake_symbols};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static GOOD_URL: &str = "https://example.com/plugins/good.mumble_plugin";
+    static HTTP_URL: &str = "http://example.com/plugins/insecure.mumble_plugin";
+    static GARBAGE_URL: &str = "not a url";
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    static NO_UPDATE_URL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn wrap(s: &'static str, release: bool) -> MumbleStringWrapper {
+        MumbleStringWrapper {
+            data: s.as_ptr().cast(),
+            size: s.len(),
+            needsReleasing: release,
+        }
+    }
+    unsafe extern "C" fn upd_true() -> bool {
+        true
+    }
+    unsafe extern "C" fn upd_false() -> bool {
+        false
+    }
+    unsafe extern "C" fn upd_slow() -> bool {
+        std::thread::sleep(Duration::from_secs(3));
+        true
+    }
+    unsafe extern "C" fn url_good_released() -> MumbleStringWrapper {
+        wrap(GOOD_URL, true)
+    }
+    unsafe extern "C" fn url_good() -> MumbleStringWrapper {
+        wrap(GOOD_URL, false)
+    }
+    unsafe extern "C" fn url_http() -> MumbleStringWrapper {
+        wrap(HTTP_URL, false)
+    }
+    unsafe extern "C" fn url_garbage() -> MumbleStringWrapper {
+        wrap(GARBAGE_URL, false)
+    }
+    unsafe extern "C" fn url_counting() -> MumbleStringWrapper {
+        NO_UPDATE_URL_CALLS.fetch_add(1, Ordering::SeqCst);
+        wrap(GOOD_URL, false)
+    }
+    unsafe extern "C" fn release_counting(p: *const std::ffi::c_void) {
+        if p == GOOD_URL.as_ptr().cast() {
+            RELEASED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn update_symbols(
+        has: crate::plugin_host::mumble_ffi::MumbleHasUpdateFn,
+        url: crate::plugin_host::mumble_ffi::MumbleGetUpdateDownloadUrlFn,
+    ) -> PluginSymbols {
+        PluginSymbols {
+            has_update: Some(has),
+            get_update_download_url: Some(url),
+            ..fake_symbols()
+        }
+    }
+
+    /// An active fake plugin with these symbols, as an update candidate.
+    fn candidate(key: &str, name: &str, syms: PluginSymbols) -> UpdateCandidate {
+        let mut a = fake_activation(key);
+        a.symbols = syms;
+        UpdateCandidate {
+            key: key.into(),
+            name: name.into(),
+            current_version: Some("1.0.0".into()),
+            plugin: manager().activate(a).unwrap(),
+        }
+    }
+
+    fn deactivate_all(keys: &[&str]) {
+        let m = manager();
+        for k in keys {
+            if let Some(p) = m.plugin_by_key(k) {
+                let _ = m.deactivate(p.id);
+            }
+        }
+        let _ = crate::plugin_host::testing::fake_log_take();
+    }
+
+    #[test]
+    fn update_check_reports_valid_https_updates_only() {
+        let _g = fake_lock();
+        let before = RELEASED.load(Ordering::SeqCst);
+        let calls_before = NO_UPDATE_URL_CALLS.load(Ordering::SeqCst);
+        let mut released = update_symbols(upd_true, url_good_released);
+        released.release_resource = Some(release_counting);
+        let found = check_updates_with(
+            vec![
+                candidate("zeta-1", "Zeta", update_symbols(upd_true, url_good)),
+                candidate("none-1", "None", update_symbols(upd_false, url_counting)),
+                candidate("http-1", "Http", update_symbols(upd_true, url_http)),
+                candidate("junk-1", "Junk", update_symbols(upd_true, url_garbage)),
+                candidate("alpha-1", "alpha", released),
+            ],
+            Duration::from_secs(5),
+        );
+        let keys: Vec<&str> = found.iter().map(|u| u.key.as_str()).collect();
+        assert_eq!(keys, vec!["alpha-1", "zeta-1"], "sorted by name: {found:?}");
+        assert_eq!(
+            found[1],
+            PluginUpdate {
+                key: "zeta-1".into(),
+                name: "Zeta".into(),
+                current_version: Some("1.0.0".into()),
+                download_url: GOOD_URL.into(),
+            }
+        );
+        // hasUpdate false: the URL getter is never called.
+        assert_eq!(NO_UPDATE_URL_CALLS.load(Ordering::SeqCst), calls_before);
+        // needsReleasing: released through mumble_releaseResource.
+        assert_eq!(RELEASED.load(Ordering::SeqCst), before + 1);
+        deactivate_all(&["zeta-1", "none-1", "http-1", "junk-1", "alpha-1"]);
+    }
+
+    #[test]
+    fn update_check_does_not_wait_for_a_blocking_plugin() {
+        let _g = fake_lock();
+        let start = Instant::now();
+        let found = check_updates_with(
+            vec![
+                candidate("slow-1", "Slow", update_symbols(upd_slow, url_good)),
+                candidate("fast-1", "Fast", update_symbols(upd_true, url_good)),
+            ],
+            Duration::from_millis(300),
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "waited {elapsed:?}");
+        let keys: Vec<&str> = found.iter().map(|u| u.key.as_str()).collect();
+        assert_eq!(keys, vec!["fast-1"]);
+        assert!(check_updates_with(Vec::new(), Duration::ZERO).is_empty());
+
+        // The straggler is still inside hasUpdate: a second check does not
+        // call it again (no second thread, no re-entry).
+        assert!(crate::plugin_host::update_check_running("slow-1"));
+        let slow = manager().plugin_by_key("slow-1").unwrap();
+        let again = check_updates_with(
+            vec![UpdateCandidate {
+                key: "slow-1".into(),
+                name: "Slow".into(),
+                current_version: None,
+                plugin: Arc::clone(&slow),
+            }],
+            Duration::from_millis(100),
+        );
+        assert!(again.is_empty());
+        // Deactivate waits (bounded) for the call in progress; afterwards the
+        // straggler does not go on to call getUpdateDownloadURL.
+        let t = Instant::now();
+        manager().deactivate(slow.id).unwrap();
+        assert!(
+            t.elapsed()
+                <= crate::plugin_host::UPDATE_CHECK_SHUTDOWN_WAIT + Duration::from_millis(500)
+        );
+        deactivate_all(&["fast-1"]);
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_versions("1.10.0", "1.9.2"), Greater);
+        assert_eq!(compare_versions("2.0", "2.0.0"), Equal);
+        assert_eq!(compare_versions("v1.2.3", "1.2.3"), Equal);
+        assert_eq!(compare_versions("1.2.3", "1.2.4"), Less);
+        assert_eq!(compare_versions("0.9.0", "1.0.0"), Less);
+    }
+
+    #[test]
+    fn update_urls_are_validated() {
+        for ok in [
+            "https://example.com/a.mumble_plugin",
+            "HTTPS://Example.COM",
+            "https://example.com:8443/x?y=1#z",
+            "https://[::1]:443/x",
+            "  https://example.com/trimmed  ",
+        ] {
+            assert!(validate_update_url(ok).is_ok(), "{ok}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(MAX_UPDATE_URL_BYTES));
+        for bad in [
+            "",
+            "http://example.com/a",
+            "ftp://example.com/a",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://",
+            "https:///path",
+            "https://user:pw@example.com/a",
+            "https://exa mple.com/a",
+            "https://example.com/a\nb",
+            "https://example.com:99999/a",
+            "https://example.com:/a",
+            "https://-bad-.com/a",
+            "https://[nothex]/a",
+            "example.com/a",
+            long.as_str(),
+        ] {
+            assert!(validate_update_url(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn update_candidates_are_installed_active_plugins_with_both_exports() {
+        let _g = fake_lock();
+        let records_dir = fresh_records();
+        let plugins = records_dir.path().join("Plugins");
+        let work = tempfile::tempdir().unwrap();
+        let lib = build("probe_plugin.c", "ffi_uc_v1", &["PLUGIN_NAME=\"UcOne\""]);
+        let src = work.path().join("uc.mumble_plugin");
+        write_bundle(&src, &lib, "1.0.0");
+        let installed = install_into(&src, &plugins).unwrap().key;
+
+        let m = manager();
+        let syms = || update_symbols(upd_false, url_good);
+        let mut with = fake_activation(&installed);
+        with.symbols = syms();
+        let mut half = fake_activation("upd-cand-half");
+        half.symbols.has_update = Some(upd_true);
+        // Both exports, but not installed by Swimble (no record / no bundle).
+        let mut by_path = fake_activation("upd-cand-by-path");
+        by_path.symbols = syms();
+        let p_with = m.activate(with).unwrap();
+        let p_half = m.activate(half).unwrap();
+        let p_path = m.activate(by_path).unwrap();
+        let keys: Vec<String> = update_candidates_in(Some(plugins.clone()))
+            .into_iter()
+            .map(|c| c.key)
+            .collect();
+        assert_eq!(keys, vec![installed.clone()]);
+        for p in [&p_with, &p_half, &p_path] {
+            m.deactivate(p.id).unwrap();
+        }
+        assert!(update_candidates_in(Some(plugins.clone())).is_empty());
+        let _ = crate::plugin_host::testing::fake_log_take();
+        remove_from(&installed, Some(&plugins)).unwrap();
+    }
+
+    #[test]
+    fn install_update_rejects_a_different_plugin() {
+        let _g = fake_lock();
+        let records_dir = fresh_records();
+        let plugins = records_dir.path().join("Plugins");
+        let work = tempfile::tempdir().unwrap();
+        let lib_v1 = build("probe_plugin.c", "ffi_iu_v1", &["PLUGIN_NAME=\"IuOne\""]);
+        let lib_v2 = build("probe_plugin.c", "ffi_iu_v2", &["PLUGIN_NAME=\"IuTwo\""]);
+        let src1 = work.path().join("v1.mumble_plugin");
+        write_bundle(&src1, &lib_v1, "1.0.0");
+        let key = install_into(&src1, &plugins).unwrap().key;
+
+        // A bundle of another plugin: refused, nothing left behind.
+        let other = work.path().join("other.mumble_plugin");
+        write_named_bundle(&other, &lib_v2, "Other Plugin", "9.0.0");
+        let r = install_update_into(&key, &other, &plugins);
+        match r {
+            Err(PluginError::InvalidArgument(msg)) => {
+                assert!(msg.contains("not an update of IuOne"), "{msg}")
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        let mut entries: Vec<String> = std::fs::read_dir(&plugins)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["update-test".to_string()]);
+        assert_eq!(manager().with_records(|s| s.records().len()).unwrap(), 1);
+        assert_eq!(record(&key).version.as_deref(), Some("1.0.0"));
+
+        // Unknown key.
+        assert!(matches!(
+            install_update_into("nope", &other, &plugins),
+            Err(PluginError::NotFound(_))
+        ));
+
+        // The same version (or an older one) is not an update.
+        let same = work.path().join("same.mumble_plugin");
+        write_bundle(&same, &lib_v2, "1.0.0");
+        assert!(matches!(
+            install_update_into(&key, &same, &plugins),
+            Err(PluginError::InvalidArgument(m)) if m.contains("not newer")
+        ));
+        // A plain library is refused (it cannot be checked without loading it).
+        assert!(matches!(
+            install_update_into(&key, &lib_v2, &plugins),
+            Err(PluginError::InvalidArgument(m)) if m.contains(".mumble_plugin")
+        ));
+        let mut entries: Vec<String> = std::fs::read_dir(&plugins)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["update-test".to_string()]);
+
+        // A real update of the same plugin is installed in place.
+        let src2 = work.path().join("v2.mumble_plugin");
+        write_bundle(&src2, &lib_v2, "2.0.0");
+        let i2 = install_update_into(&key, &src2, &plugins).unwrap();
+        assert_eq!(i2.key, key);
+        assert_eq!(i2.version.as_deref(), Some("2.0.0"));
+        assert!(!plugins.join("update-test").join("1.0.0").exists());
+        assert!(plugins.join("update-test").join("2.0.0").is_dir());
+        assert_eq!(manager().with_records(|s| s.records().len()).unwrap(), 1);
+        remove_from(&key, Some(&plugins)).unwrap();
     }
 }

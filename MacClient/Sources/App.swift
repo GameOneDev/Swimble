@@ -214,6 +214,11 @@ struct SwimbleApp: App {
                 }
                 .disabled(!PluginCenter.shared.isAvailable)
 
+                Button("Check for Plugin Updates…") {
+                    PluginUpdateController.shared.checkNow(userInitiated: true, origin: .mainWindow)
+                }
+                .disabled(!PluginCenter.shared.isBootstrapped || PluginUpdateController.shared.isBusy)
+
                 OpenSettingsButton(title: "Plugin Settings…", store: activeStore, tab: .plugins)
 
                 if PluginCenter.shared.safeMode {
@@ -492,6 +497,7 @@ struct ServerWindowView: View {
                 PluginInstallFlow.handleDrop(urls)
             }
             .pluginTrustSheet(origin: .mainWindow, store: store)
+            .pluginUpdateSheet(origin: .mainWindow, store: store)
             // "‹Plugin› asks" sheets and plugin windows requested by the host.
             .pluginPrompts(store: store)
             .pluginWindowOpener()

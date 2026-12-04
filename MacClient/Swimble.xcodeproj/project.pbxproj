@@ -15,6 +15,7 @@
 		0B99E1898DE3A3E9BF2A9881 /* AccessTokensModal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AB377838FC88B339CD7CF7B /* AccessTokensModal.swift */; };
 		0BE3913C5C1E27A70CDFDBB3 /* SpeakingOrbView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B65D69B0D575EC2E37531211 /* SpeakingOrbView.swift */; };
 		0C345CAE35DA5EF8C6D399B8 /* SettingsModal.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC4FC784298C1A436B1DD7B1 /* SettingsModal.swift */; };
+		0CCC45F69DACC77EFC427E84 /* PluginUpdates.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C9FB3A232847B4D617AEA28 /* PluginUpdates.swift */; };
 		12A043290A4A10D145A23829 /* EditChannelDescriptionModal.swift in Sources */ = {isa = PBXBuildFile; fileRef = EABB288D78F88716DCE03174 /* EditChannelDescriptionModal.swift */; };
 		15A5488C85F5CC37D574AFFD /* mumble_core.swift in Sources */ = {isa = PBXBuildFile; fileRef = 090F1C2C11C1D6A404A98B96 /* mumble_core.swift */; };
 		15AD4297491797A7F7697575 /* ChangeCommentModal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E16BCEE35061B61400BAD4E /* ChangeCommentModal.swift */; };
@@ -194,6 +195,7 @@
 		94799A9AE72F6B6C896EAAB8 /* NativeAudioBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NativeAudioBridge.h; sourceTree = "<group>"; };
 		95D67961E1365E062F455260 /* CoreAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreAudio.framework; path = System/Library/Frameworks/CoreAudio.framework; sourceTree = SDKROOT; };
 		9C79B0192157D38E58756B39 /* OpenMumbleLinkModal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenMumbleLinkModal.swift; sourceTree = "<group>"; };
+		9C9FB3A232847B4D617AEA28 /* PluginUpdates.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginUpdates.swift; sourceTree = "<group>"; };
 		9D35495333349DC544F5DFB2 /* MediaHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaHandler.swift; sourceTree = "<group>"; };
 		9E16BCEE35061B61400BAD4E /* ChangeCommentModal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangeCommentModal.swift; sourceTree = "<group>"; };
 		A28F4EA9B64C4FCE22002778 /* PluginStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginStageView.swift; sourceTree = "<group>"; };
@@ -449,6 +451,7 @@
 				C7026D9619EA04E45FBC9D58 /* PluginSlotHost.swift */,
 				A28F4EA9B64C4FCE22002778 /* PluginStageView.swift */,
 				AED15B5466EDF1F360616E89 /* PluginTrustSheet.swift */,
+				9C9FB3A232847B4D617AEA28 /* PluginUpdates.swift */,
 				EB938347E560F04F6D2F9658 /* PluginWindowScene.swift */,
 				B404DC05E09FDE8ECC269E97 /* PromptPresenter.swift */,
 				A363AFDF464AFC9D1850DE98 /* SUINodes.swift */,
@@ -680,6 +683,7 @@
 				18011065B0B64C7EAEDADBE1 /* PluginSlotHost.swift in Sources */,
 				3829917626BB6EF636D02132 /* PluginStageView.swift in Sources */,
 				B9B9C80D1DE1D50A6ABEF71F /* PluginTrustSheet.swift in Sources */,
+				0CCC45F69DACC77EFC427E84 /* PluginUpdates.swift in Sources */,
 				208AF9E62E2AFD94FBF0F8EC /* PluginWindowScene.swift in Sources */,
 				8AB85CDF0786AD468B649758 /* PromptPresenter.swift in Sources */,
 				7459BEF006ECE1CDB5C4E4C3 /* RegisteredUsersModal.swift in Sources */,

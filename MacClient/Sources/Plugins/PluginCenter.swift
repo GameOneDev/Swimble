@@ -103,6 +103,7 @@ public final class PluginCenter {
                 self.loadSnapshots()
                 self.chatCommands = manager.chatCommands()
                 self.queueMigratedTrust(paths: legacy)
+                self.queueChangedTrust()
             } catch {
                 self.lastError = Self.describe(error)
             }
@@ -110,6 +111,9 @@ public final class PluginCenter {
             self.pluginsDidChange()
             self.focusDidChange(to: GlobalPTT.shared.activeStore)
             for store in MumbleStore.activeStores { self.connectionChanged(store: store) }
+            // Mumble asks plugins for updates once they are loaded (off the
+            // main thread in Rust; skipped in safe mode or when turned off).
+            PluginUpdateController.shared.checkAtLaunchIfEnabled()
         }
     }
 
@@ -138,6 +142,15 @@ public final class PluginCenter {
     private func queueMigratedTrust(paths: [String]) {
         guard !paths.isEmpty else { return }
         for info in plugins where paths.contains(info.path) && info.enabled && !info.trusted {
+            if let sha = info.sha256 { enqueueTrust(PluginTrustRequest(info: info, sha256: sha, origin: .mainWindow, enableAfterTrust: true)) }
+        }
+    }
+
+    /// Enabled plugins whose library changed since it was trusted (typically
+    /// an update installed before the last quit) ask to be trusted again at
+    /// launch instead of staying off with only a row error.
+    private func queueChangedTrust() {
+        for info in plugins where info.enabled && !info.loaded && !info.trusted && info.trustOutdated {
             if let sha = info.sha256 { enqueueTrust(PluginTrustRequest(info: info, sha256: sha, origin: .mainWindow, enableAfterTrust: true)) }
         }
     }
