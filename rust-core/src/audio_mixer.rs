@@ -44,6 +44,9 @@ pub struct FetchedUser {
     pub gains: [f32; 2],
     /// 1 or 2 (interleaved).
     pub channels: usize,
+    /// Positional or virtual-seating gains apply: a stereo source is
+    /// downmixed first (as Mumble does) so panning can't drop a channel.
+    pub spatialized: bool,
     /// Buffer (capacity reused); the valid part is `pcm[..len * channels]`.
     pub pcm: Vec<f32>,
     /// Frames (samples per channel).
@@ -57,6 +60,7 @@ impl Default for FetchedUser {
             is_speech: false,
             gains: [1.0, 1.0],
             channels: 1,
+            spatialized: false,
             pcm: Vec::new(),
             len: 0,
         }
@@ -140,6 +144,7 @@ pub struct UserAudioState {
     /// Decoder output channels: 2 once the sender transmits stereo Opus
     /// (music bots); Opus upmixes any later mono packets.
     channels: usize,
+    spatialized: bool,
     sequence: Option<u64>,
     packets: BTreeMap<u64, Vec<u8>>,
     last_frame_samples: usize,
@@ -166,6 +171,7 @@ impl UserAudioState {
             decoder,
             jitter_queue: VecDeque::with_capacity(9600),
             channels: 1,
+            spatialized: false,
             sequence: None,
             packets: BTreeMap::new(),
             last_frame_samples: 960,
@@ -549,6 +555,7 @@ impl AudioMixer {
                 [1.0, 1.0]
             };
             u.render_gains = gains.map(|g| g * gain);
+            u.spatialized = (u.position.is_some() && self.listener.is_some()) || self.spatial;
             let target = self
                 .jitter_samples
                 .max((u.jitter_ewma * 4.0 * 48.0) as usize)
@@ -601,7 +608,14 @@ impl AudioMixer {
                 } else if !u.packets.is_empty()
                     || (u.is_talking && u.last_packet_time.elapsed() < TALKING_TIMEOUT)
                 {
-                    let size = u.last_frame_samples.min(5760);
+                    // Conceal up to the next packet that did arrive, never
+                    // past it (frame sizes can shrink mid-stream).
+                    let mut size = u.last_frame_samples.min(5760);
+                    if let Some((&seq, _)) = u.packets.first_key_value() {
+                        if seq > next {
+                            size = size.min((seq - next) as usize * 480);
+                        }
+                    }
                     if let Some((_, payload)) = u
                         .packets
                         .first_key_value()
@@ -643,6 +657,7 @@ impl AudioMixer {
             out.is_speech = true;
             out.gains = u.render_gains;
             out.channels = ch;
+            out.spatialized = u.spatialized;
             if out.pcm.len() < frames * ch {
                 out.pcm.resize(frames.max(MAX_RENDER_FRAMES) * ch, 0.0);
             }
@@ -672,7 +687,15 @@ impl AudioMixer {
         self.render_buffer[..frames * 2].fill(0.0);
         for u in fetched.active() {
             let len = u.len.min(frames);
-            if u.channels == 2 {
+            if u.channels == 2 && u.spatialized {
+                for (i, pair) in u.pcm[..len * 2].chunks_exact(2).enumerate() {
+                    let mono = (pair[0] + pair[1]) * 0.5;
+                    let mono = if mono.is_finite() { mono } else { 0.0 };
+                    for c in 0..2 {
+                        self.render_buffer[i * 2 + c] += mono * u.gains[c];
+                    }
+                }
+            } else if u.channels == 2 {
                 for (i, &sample) in u.pcm[..len * 2].iter().enumerate() {
                     let sample = if sample.is_finite() { sample } else { 0.0 };
                     self.render_buffer[i] += sample * u.gains[i % 2];
@@ -1011,7 +1034,7 @@ mod tests {
         user.primed = true;
         user.sequence = Some(0);
         mixer.render(1920, false);
-        assert!(mixer.users[&1].packets.keys().all(|&seq| seq >= 4));
+        assert!(mixer.users[&1].packets.is_empty());
     }
     #[test]
     fn encoder_respects_server_budget_and_packet_duration() {
