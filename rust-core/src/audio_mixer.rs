@@ -157,6 +157,9 @@ impl UserAudioState {
     }
 }
 
+/// Per-user cap on packets waiting for playback.
+const MAX_QUEUED_PACKETS: usize = 128;
+
 pub struct AudioMixer {
     encoder: opus::Encoder,
     mic_accumulator: Vec<f32>,
@@ -385,7 +388,9 @@ impl AudioMixer {
             if user.packets.is_empty() && user.jitter_queue.is_empty() && !user.primed {
                 user.queued_at = Instant::now();
             }
-            if user.packets.len() < 32 {
+            // Room for bursty senders (music bots queue ahead): ~2.5 s of
+            // 20 ms frames. Beyond that the stream is broken anyway.
+            if user.packets.len() < MAX_QUEUED_PACKETS {
                 user.packets.insert(packet.sequence, packet.opus_payload);
             }
         }
@@ -532,6 +537,15 @@ impl AudioMixer {
             let mut pcm = [0.0f32; 5760];
             while u.jitter_queue.len() < frames {
                 let Some(mut next) = u.sequence else { break };
+                // Packets behind the play position can never be played;
+                // left in the map they block gap recovery and the queue cap.
+                while u
+                    .packets
+                    .first_key_value()
+                    .is_some_and(|(&seq, _)| seq < next)
+                {
+                    u.packets.pop_first();
+                }
                 // Bound recovery after a long gap rather than manufacturing seconds of PLC.
                 if let Some((&seq, _)) = u.packets.first_key_value() {
                     if seq > next + 20 {
@@ -809,11 +823,11 @@ mod tests {
             opus_payload: encoded[..len].to_vec(),
             positional_data: None,
         };
-        for seq in 0..100 {
+        for seq in 0..(MAX_QUEUED_PACKETS as u64 + 100) {
             packet.sequence = seq;
             m.process_incoming_voice(packet.clone(), 1.0, false, false);
         }
-        assert!(m.users[&1].packets.len() <= 32);
+        assert!(m.users[&1].packets.len() <= MAX_QUEUED_PACKETS);
         let len = m.users[&1].jitter_queue.len();
         m.process_incoming_voice(packet, 1.0, false, false);
         assert_eq!(m.users[&1].jitter_queue.len(), len);
@@ -854,6 +868,38 @@ mod tests {
         mixer.render(960, false);
         assert_eq!(mixer.users[&1].sequence, Some(8));
         assert!(output.pop().is_ok());
+    }
+    #[test]
+    fn packets_behind_the_play_position_are_dropped() {
+        let (mut mixer, _output) = fixture();
+        let mut encoder =
+            opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut buffer = [0u8; 1024];
+        let size = encoder.encode_float(&[0.2; 960], &mut buffer).unwrap();
+        // 20 ms frames numbered one per packet: after 0 plays, 1 is behind
+        // the play position (2) and must not linger in the queue.
+        for sequence in [0, 1, 2] {
+            mixer.process_incoming_voice(
+                ServerVoicePacket {
+                    volume_adjustment: 1.0,
+                    codec: 4,
+                    target: 0,
+                    session_id: 1,
+                    sequence,
+                    is_terminator: false,
+                    opus_payload: buffer[..size].to_vec(),
+                    positional_data: None,
+                },
+                1.0,
+                false,
+                false,
+            );
+        }
+        let user = mixer.users.get_mut(&1).unwrap();
+        user.primed = true;
+        user.sequence = Some(0);
+        mixer.render(1920, false);
+        assert!(mixer.users[&1].packets.keys().all(|&seq| seq >= 4));
     }
     #[test]
     fn encoder_respects_server_budget_and_packet_duration() {
