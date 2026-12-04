@@ -35,16 +35,40 @@ fn link_frame(f: &crate::plugin_host::positional::PositionalFrame) -> crate::pos
     }
 }
 
-/// One user's mono 48 kHz audio for the current block (three-phase render).
-#[derive(Default)]
+/// One user's 48 kHz audio for the current block (three-phase render):
+/// mono, or interleaved stereo for senders that transmit stereo Opus.
 pub struct FetchedUser {
     pub session: u32,
     pub is_speech: bool,
     /// Left/right gain applied in the mix phase.
     pub gains: [f32; 2],
-    /// Buffer (capacity reused); the valid part is `pcm[..len]`.
+    /// 1 or 2 (interleaved).
+    pub channels: usize,
+    /// Buffer (capacity reused); the valid part is `pcm[..len * channels]`.
     pub pcm: Vec<f32>,
+    /// Frames (samples per channel).
     pub len: usize,
+}
+
+impl Default for FetchedUser {
+    fn default() -> Self {
+        Self {
+            session: 0,
+            is_speech: false,
+            gains: [1.0, 1.0],
+            channels: 1,
+            pcm: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+/// Channel count of an Opus packet (TOC byte, RFC 6716 §3.1).
+fn opus_packet_channels(payload: &[u8]) -> usize {
+    match payload.first() {
+        Some(toc) if toc & 0x04 != 0 => 2,
+        _ => 1,
+    }
 }
 
 /// Output of [`AudioMixer::render_decode`].
@@ -86,11 +110,11 @@ pub fn render_shared(
     };
     let mut fetched = lock().render_decode(frames);
     for u in fetched.active_mut() {
-        let len = u.len;
+        let samples = u.len * u.channels;
         audio_hooks::on_audio_source_fetched(
             conn,
-            &mut u.pcm[..len],
-            1,
+            &mut u.pcm[..samples],
+            u.channels as u16,
             SAMPLE_RATE,
             u.is_speech,
             u.session,
@@ -111,7 +135,11 @@ pub fn render_shared(
 pub struct UserAudioState {
     pub session_id: u32,
     pub decoder: opus::Decoder,
+    /// Decoded audio waiting to play; interleaved when `channels == 2`.
     pub jitter_queue: VecDeque<f32>,
+    /// Decoder output channels: 2 once the sender transmits stereo Opus
+    /// (music bots); Opus upmixes any later mono packets.
+    channels: usize,
     sequence: Option<u64>,
     packets: BTreeMap<u64, Vec<u8>>,
     last_frame_samples: usize,
@@ -137,6 +165,7 @@ impl UserAudioState {
             session_id,
             decoder,
             jitter_queue: VecDeque::with_capacity(9600),
+            channels: 1,
             sequence: None,
             packets: BTreeMap::new(),
             last_frame_samples: 960,
@@ -385,6 +414,17 @@ impl AudioMixer {
         }
 
         if !packet.opus_payload.is_empty() {
+            if user.channels == 1 && opus_packet_channels(&packet.opus_payload) == 2 {
+                // Stereo sender: decode in stereo from now on. Queued mono
+                // audio is duplicated into both channels.
+                if let Ok(decoder) = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo) {
+                    user.decoder = decoder;
+                    user.channels = 2;
+                    let mono: Vec<f32> = user.jitter_queue.drain(..).collect();
+                    user.jitter_queue
+                        .extend(mono.into_iter().flat_map(|s| [s, s]));
+                }
+            }
             if user.packets.is_empty() && user.jitter_queue.is_empty() && !user.primed {
                 user.queued_at = Instant::now();
             }
@@ -534,8 +574,9 @@ impl AudioMixer {
             if !u.primed {
                 continue;
             }
-            let mut pcm = [0.0f32; 5760];
-            while u.jitter_queue.len() < frames {
+            let ch = u.channels;
+            let mut pcm = [0.0f32; 5760 * 2];
+            while u.jitter_queue.len() < frames * ch {
                 let Some(mut next) = u.sequence else { break };
                 // Packets behind the play position can never be played;
                 // left in the map they block gap recovery and the queue cap.
@@ -554,7 +595,9 @@ impl AudioMixer {
                     }
                 }
                 let decoded = if let Some(payload) = u.packets.remove(&next) {
-                    u.decoder.decode_float(&payload, &mut pcm, false).ok()
+                    u.decoder
+                        .decode_float(&payload, &mut pcm[..5760 * ch], false)
+                        .ok()
                 } else if !u.packets.is_empty()
                     || (u.is_talking && u.last_packet_time.elapsed() < TALKING_TIMEOUT)
                 {
@@ -564,9 +607,13 @@ impl AudioMixer {
                         .first_key_value()
                         .filter(|(seq, _)| **seq == next + (size / 480) as u64)
                     {
-                        u.decoder.decode_float(payload, &mut pcm[..size], true).ok()
+                        u.decoder
+                            .decode_float(payload, &mut pcm[..size * ch], true)
+                            .ok()
                     } else {
-                        u.decoder.decode_float(&[], &mut pcm[..size], false).ok()
+                        u.decoder
+                            .decode_float(&[], &mut pcm[..size * ch], false)
+                            .ok()
                     }
                 } else {
                     None
@@ -576,11 +623,13 @@ impl AudioMixer {
                 };
                 u.last_frame_samples = count;
                 u.sequence = Some(next + (count / 480).max(1) as u64);
-                u.jitter_queue.extend(
-                    pcm[..count]
-                        .iter()
-                        .map(|&s| if s.is_finite() { s } else { 0.0 }),
-                );
+                u.jitter_queue.extend(pcm[..count * ch].iter().map(|&s| {
+                    if s.is_finite() {
+                        s
+                    } else {
+                        0.0
+                    }
+                }));
             }
             if slot == fetched.users.len() {
                 fetched.users.push(FetchedUser::default());
@@ -593,11 +642,15 @@ impl AudioMixer {
             // after the talking state ended.
             out.is_speech = true;
             out.gains = u.render_gains;
-            if out.pcm.len() < frames {
-                out.pcm.resize(frames.max(MAX_RENDER_FRAMES), 0.0);
+            out.channels = ch;
+            if out.pcm.len() < frames * ch {
+                out.pcm.resize(frames.max(MAX_RENDER_FRAMES) * ch, 0.0);
             }
-            let take = frames.min(u.jitter_queue.len());
-            for (dst, src) in out.pcm[..take].iter_mut().zip(u.jitter_queue.drain(..take)) {
+            let take = frames.min(u.jitter_queue.len() / ch);
+            for (dst, src) in out.pcm[..take * ch]
+                .iter_mut()
+                .zip(u.jitter_queue.drain(..take * ch))
+            {
                 *dst = src;
             }
             out.len = take;
@@ -618,10 +671,18 @@ impl AudioMixer {
         self.render_frames = frames;
         self.render_buffer[..frames * 2].fill(0.0);
         for u in fetched.active() {
-            for (i, &sample) in u.pcm[..u.len.min(frames)].iter().enumerate() {
-                let sample = if sample.is_finite() { sample } else { 0.0 };
-                for c in 0..2 {
-                    self.render_buffer[i * 2 + c] += sample * u.gains[c];
+            let len = u.len.min(frames);
+            if u.channels == 2 {
+                for (i, &sample) in u.pcm[..len * 2].iter().enumerate() {
+                    let sample = if sample.is_finite() { sample } else { 0.0 };
+                    self.render_buffer[i] += sample * u.gains[i % 2];
+                }
+            } else {
+                for (i, &sample) in u.pcm[..len].iter().enumerate() {
+                    let sample = if sample.is_finite() { sample } else { 0.0 };
+                    for c in 0..2 {
+                        self.render_buffer[i * 2 + c] += sample * u.gains[c];
+                    }
                 }
             }
         }
@@ -868,6 +929,57 @@ mod tests {
         mixer.render(960, false);
         assert_eq!(mixer.users[&1].sequence, Some(8));
         assert!(output.pop().is_ok());
+    }
+    #[test]
+    fn stereo_senders_keep_left_and_right_apart() {
+        let (mut mixer, mut output) = fixture();
+        let mut encoder =
+            opus::Encoder::new(48000, opus::Channels::Stereo, opus::Application::Audio).unwrap();
+        let _ = encoder.set_bitrate(opus::Bitrate::Bits(128000));
+        // Left: 440 Hz tone, right: silence.
+        let mut frame = [0.0f32; 960 * 2];
+        let mut buffer = [0u8; 1500];
+        for sequence in 0..6u64 {
+            for i in 0..960 {
+                let t = (sequence as usize * 960 + i) as f32 / 48000.0;
+                frame[i * 2] = (t * 440.0 * std::f32::consts::TAU).sin() * 0.5;
+                frame[i * 2 + 1] = 0.0;
+            }
+            let size = encoder.encode_float(&frame, &mut buffer).unwrap();
+            assert_eq!(opus_packet_channels(&buffer[..size]), 2);
+            mixer.process_incoming_voice(
+                ServerVoicePacket {
+                    volume_adjustment: 1.0,
+                    codec: 4,
+                    target: 0,
+                    session_id: 1,
+                    sequence: sequence * 2,
+                    is_terminator: false,
+                    opus_payload: buffer[..size].to_vec(),
+                    positional_data: None,
+                },
+                1.0,
+                false,
+                false,
+            );
+        }
+        assert_eq!(mixer.users[&1].channels, 2);
+        let user = mixer.users.get_mut(&1).unwrap();
+        user.primed = true;
+        user.sequence = Some(0);
+        mixer.render(960 * 5, false);
+        let (mut left, mut right) = (0.0f32, 0.0f32);
+        let mut i = 0;
+        while let Ok(sample) = output.pop() {
+            if i % 2 == 0 {
+                left += sample * sample;
+            } else {
+                right += sample * sample;
+            }
+            i += 1;
+        }
+        assert_eq!(i, 960 * 5 * 2);
+        assert!(left > 100.0 * right.max(1e-6), "left={left} right={right}");
     }
     #[test]
     fn packets_behind_the_play_position_are_dropped() {
