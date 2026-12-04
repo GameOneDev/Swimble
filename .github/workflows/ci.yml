@@ -111,9 +111,16 @@ jobs:
             -derivedDataPath build/ci-derived-data \
             "LIBRARY_SEARCH_PATHS=$PWD/build/opus-macos26/lib $PWD/MacClient/Generated" \
             test
+      # `test` builds only the run destination's arch (arm64), so build the
+      # universal app separately with a generic destination and check that.
       - name: Verify universal app
         run: |
           set -euo pipefail
+          xcodebuild -project MacClient/Swimble.xcodeproj -scheme Swimble \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build/ci-derived-data \
+            "LIBRARY_SEARCH_PATHS=$PWD/build/opus-macos26/lib $PWD/MacClient/Generated" \
+            build
           app="build/ci-derived-data/Build/Products/Debug/Swimble.app"
           archs="$(lipo -archs "$app/Contents/MacOS/Swimble")"
           echo "Swimble.app: $archs"
