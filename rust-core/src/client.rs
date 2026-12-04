@@ -2183,9 +2183,15 @@ impl MumbleClient {
     }
 
     pub fn set_self_mute(&self, muted: bool) {
-        let change = apply_self_flags(&self.state, Some(muted), None);
+        // Un-muting while deafened also un-deafens (Mumble client
+        // convention). Murmur does not do this itself.
+        let change = apply_self_flags(&self.state, Some(muted), (!muted).then_some(false));
+        let undeafen = change
+            .as_ref()
+            .is_some_and(|(_, fields)| fields.contains(&UserField::SelfDeaf));
         let msg = proto::UserState {
             self_mute: Some(muted),
+            self_deaf: undeafen.then_some(false),
             ..Default::default()
         };
         self.send_proto(TYPE_USER_STATE, &msg);
