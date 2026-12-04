@@ -36,7 +36,22 @@ struct SUIVideoPlayerView: View {
     var body: some View {
         let fill = node.string("fit") == "fill"
         let stats = node.stats
-        VideoPlayerSurface(surface: node.surfaceId, fill: fill)
+        // While this inline player has a full-screen window open, it lets go
+        // of its own layer. Otherwise a second renderer sits in the covered
+        // main window, where its queue is never drained: it pins frame
+        // buffers and the full-screen picture stutters and repeats.
+        Group {
+            if fullscreen == nil {
+                VideoPlayerSurface(surface: node.surfaceId, fill: fill)
+            } else {
+                Color.black
+                    .overlay {
+                        Label("Playing in full screen", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+            }
+        }
             .modifier(VideoPlayerFrame(node: node, fill: fill, fullscreen: isFullscreen))
             .overlay {
                 chrome
@@ -497,7 +512,7 @@ final class VideoPlayerFullscreen {
         window.title = node.string("title") ?? "Video"
         window.isReleasedWhenClosed = false
         window.backgroundColor = .black
-        window.collectionBehavior = [.fullScreenNone, .moveToActiveSpace]
+        window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         window.hidesOnDeactivate = false
 
         // A fixed-size hosting view: the window never takes its size from

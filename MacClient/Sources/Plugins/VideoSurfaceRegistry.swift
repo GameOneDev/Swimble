@@ -301,6 +301,8 @@ final class VideoSurfaceSink: @unchecked Sendable {
     private var pool: CVPixelBufferPool?
     private var poolWidth = 0
     private var poolHeight = 0
+    /// Frames dropped because the pool had no free buffer (under poolLock).
+    private var droppedFrames = 0
 
     init(surface: UInt64, queue: DispatchQueue) {
         self.surface = surface
@@ -345,7 +347,15 @@ final class VideoSurfaceSink: @unchecked Sendable {
         lock.unlock()
         guard !isClosed, let frame, let sample = VideoSampleFactory.makeSampleBuffer(frame) else { return }
         lastSample = sample
-        for target in targets { target.enqueue(sample) }
+        // One sample per renderer (cheap: they wrap the same pixel buffer),
+        // so renderers never share one sample's attachments and timing.
+        for (index, target) in targets.enumerated() {
+            if index == 0 {
+                target.enqueue(sample)
+            } else if let copy = VideoSampleFactory.makeSampleBuffer(frame) {
+                target.enqueue(copy)
+            }
+        }
     }
 
     func attach(view: ObjectIdentifier, renderer: VideoRendererBox) {
@@ -399,9 +409,15 @@ final class VideoSurfaceSink: @unchecked Sendable {
         guard let pool else { return nil }
         var buffer: CVPixelBuffer?
         // Bounded: when the renderers hold too many buffers the frame is dropped.
-        let aux = [kCVPixelBufferPoolAllocationThresholdKey as String: 8] as CFDictionary
+        let aux = [kCVPixelBufferPoolAllocationThresholdKey as String: 16] as CFDictionary
         let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(kCFAllocatorDefault, pool, aux, &buffer)
-        guard status == kCVReturnSuccess else { return nil }
+        guard status == kCVReturnSuccess else {
+            droppedFrames &+= 1
+            if droppedFrames == 1 || droppedFrames % 300 == 0 {
+                NSLog("Swimble: video surface dropped %d frame(s): no free buffer (status %d)", droppedFrames, status)
+            }
+            return nil
+        }
         return buffer
     }
 }
