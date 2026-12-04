@@ -42,7 +42,9 @@ pub struct AudioPort {
 unsafe impl Sync for AudioPort {}
 impl AudioPort {
     pub fn new() -> Arc<Self> {
-        let (cp, cc) = rtrb::RingBuffer::new(16);
+        // Sink-node capture delivers a block every I/O cycle (~3-10 ms);
+        // 64 blocks keep >= ~200 ms of headroom for a stalled worker.
+        let (cp, cc) = rtrb::RingBuffer::new(64);
         let (sp, sc) = rtrb::RingBuffer::new(9600 * 2);
         Arc::new(Self {
             capture: UnsafeCell::new(cp),

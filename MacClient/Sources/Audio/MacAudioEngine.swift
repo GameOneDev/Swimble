@@ -15,8 +15,75 @@ private struct AudioGraphMode: Equatable, CustomStringConvertible {
     var voiceProcessing: Bool
     var input: Bool
     var routeDevices: Bool
+    /// Read the mic with an AVAudioSinkNode (every I/O cycle, a few ms)
+    /// instead of a tap (macOS delivers taps in >= 100 ms buffers).
+    var sinkCapture: Bool = false
     var description: String {
-        "vpio=\(voiceProcessing) input=\(input) route=\(routeDevices)"
+        "vpio=\(voiceProcessing) input=\(input) route=\(routeDevices) capture=\(input ? (sinkCapture ? "sink" : "tap") : "none")"
+    }
+}
+
+/// Microphone processing shared by the sink-node and tap paths. Runs on the
+/// CoreAudio I/O thread: no allocation, locks, or actor/ObjC access. Only
+/// one capture callback is active at a time.
+final class MicProcessor: @unchecked Sendable {
+    /// Largest chunk handed to Rust in one call (its block holds 8192).
+    static let chunkFrames = 4096
+    private let endpoint: NativeAudioEndpoint
+    private let transmitState: AudioTransmitState
+    private let captureConfig: AudioCaptureConfig
+    private let flow: AudioFlowCounters
+    /// Scratch for de-interleaving channel 0 of interleaved input.
+    private let scratch: UnsafeMutablePointer<Float>
+
+    init(endpoint: NativeAudioEndpoint, transmitState: AudioTransmitState, captureConfig: AudioCaptureConfig, flow: AudioFlowCounters) {
+        self.endpoint = endpoint
+        self.transmitState = transmitState
+        self.captureConfig = captureConfig
+        self.flow = flow
+        scratch = .allocate(capacity: Self.chunkFrames)
+        scratch.initialize(repeating: 0, count: Self.chunkFrames)
+    }
+    deinit { scratch.deallocate() }
+
+    /// Channel 0 of a CoreAudio buffer list (deinterleaved or interleaved).
+    func process(list: UnsafePointer<AudioBufferList>, frames: Int, rate: UInt32) {
+        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
+        guard frames > 0, let first = buffers.first, let data = first.mData else { return }
+        let samples = data.assumingMemoryBound(to: Float.self)
+        let stride = Int(max(1, first.mNumberChannels))
+        guard Int(first.mDataByteSize) >= frames * stride * MemoryLayout<Float>.size else { return }
+        if stride == 1 {
+            process(samples: samples, frames: frames, rate: rate)
+            return
+        }
+        var offset = 0
+        while offset < frames {
+            let chunk = min(Self.chunkFrames, frames - offset)
+            for i in 0..<chunk { scratch[i] = samples[(offset + i) * stride] }
+            process(samples: scratch, frames: chunk, rate: rate)
+            offset += chunk
+        }
+    }
+
+    func process(samples: UnsafePointer<Float>, frames: Int, rate: UInt32) {
+        guard frames > 0, rate > 0 else { return }
+        flow.captured.add(1, ordering: .relaxed)
+        let amp = captureConfig.amplification
+        var sumSquares: Float = 0.0
+        for i in 0..<frames { let sample = samples[i] * amp; sumSquares += sample * sample }
+        let rms = sqrt(sumSquares / Float(frames))
+        let db = 20.0 * log10(max(rms, 1e-5))
+        let result = transmitState.processAudio(db: db, now: CACurrentMediaTime())
+        let target: Int32 = result.shouldTransmit ? Int32(result.target ?? 0) : -1
+        // Taps deliver ~100 ms (9600 frames at 96 kHz); the Rust capture
+        // block holds 8192. Hand large buffers over in chunks.
+        var offset = 0
+        while offset < frames {
+            let chunk = min(Self.chunkFrames, frames - offset)
+            swimble_audio_capture(endpoint.handle, samples + offset, UInt32(chunk), rate, amp, target)
+            offset += chunk
+        }
     }
 }
 
@@ -53,6 +120,11 @@ public final class MacAudioEngine: @unchecked Sendable {
     /// VoiceProcessingIO failed once; don't retry it until the echo
     /// cancellation setting changes.
     @ObservationIgnored private var voiceProcessingFailed = false
+    /// The sink node delivered no microphone audio once; use the tap for the
+    /// rest of the session.
+    @ObservationIgnored private var sinkCaptureFailed = false
+    @ObservationIgnored private var sinkNode: AVAudioSinkNode?
+    @ObservationIgnored private var micProcessor: MicProcessor!
     /// A short explanation when audio runs in a reduced mode (shown in Settings).
     public var statusNote: String?
     /// Posts user-visible audio problems (wired to the chat log by MumbleStore).
@@ -218,6 +290,7 @@ public final class MacAudioEngine: @unchecked Sendable {
             self.isVoiceProcessingEnabled = true
         }
 
+        micProcessor = MicProcessor(endpoint: endpoint, transmitState: transmitState, captureConfig: captureConfig, flow: flow)
         configureFromSettings(state: SettingsState.shared)
         let micOverride = PluginCenter.shared.micActivationOverride
         self.pluginMicActivationOverride = micOverride
@@ -249,6 +322,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         for player in testPlayers.values { player.stop() }
         testPlayers.removeAll()
         sourceNode = nil
+        sinkNode = nil
         engine = AVAudioEngine()
         routedInput = false; routedOutput = false
         observeConfigurationChanges()
@@ -321,6 +395,11 @@ public final class MacAudioEngine: @unchecked Sendable {
             }
         } else if micStatus != .notDetermined {
             audioLog.error("Microphone access is \(micStatus == .denied ? "denied" : "restricted", privacy: .public)")
+        }
+        // Each mic mode first with the low-latency sink node, then with a tap.
+        modes = modes.flatMap { mode -> [AudioGraphMode] in
+            var sink = mode; sink.sinkCapture = true
+            return sinkCaptureFailed ? [mode] : [sink, mode]
         }
         // Last resort: playback only, so the user can at least hear others.
         modes.append(AudioGraphMode(voiceProcessing: false, input: false, routeDevices: false))
@@ -407,6 +486,15 @@ public final class MacAudioEngine: @unchecked Sendable {
             if inputStalled && !outputStalled { remaining.removeAll { !$0.input } }
             if outputStalled && !inputStalled && mode.input { remaining.removeAll { !$0.input } }
             if outputStalled && mode.voiceProcessing { self.voiceProcessingFailed = true }
+            if inputStalled && !outputStalled && mode.sinkCapture {
+                // Same setup with a tap next; keep using taps afterwards.
+                self.sinkCaptureFailed = true
+                var tap = mode; tap.sinkCapture = false
+                remaining.removeAll { $0 == tap }
+                remaining.insert(tap, at: 0)
+            }
+            if self.voiceProcessingFailed { remaining.removeAll { $0.voiceProcessing } }
+            if self.sinkCaptureFailed { remaining.removeAll { $0.sinkCapture } }
             guard !remaining.isEmpty else {
                 if inputStalled {
                     self.statusNote = "No audio is arriving from the microphone."
@@ -477,11 +565,19 @@ public final class MacAudioEngine: @unchecked Sendable {
         }
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: playbackFormat)
 
-        // Microphone tap.
-        // Created via nonisolated helper to prevent actor-isolation crashes on CoreAudio threads.
-        if let inputNode {
-            Self.installTap(on: inputNode) { [weak self] buffer in
-                self?.processMicBuffer(buffer)
+        // Microphone: a sink node pulls every I/O cycle; a tap is the
+        // fallback. Both are created via nonisolated helpers so the
+        // callbacks don't inherit MainActor isolation.
+        var micSink: AVAudioSinkNode?
+        if let inputNode, let captureFormat {
+            if mode.sinkCapture {
+                let sink = Self.createSinkNode(processor: micProcessor, rate: UInt32(captureFormat.sampleRate))
+                engine.attach(sink)
+                engine.connect(inputNode, to: sink, format: captureFormat)
+                micSink = sink
+                sinkNode = sink
+            } else {
+                Self.installTap(on: inputNode, processor: micProcessor)
             }
         }
 
@@ -490,7 +586,13 @@ public final class MacAudioEngine: @unchecked Sendable {
             engine.prepare()
             try engine.start()
         } catch {
-            inputNode?.removeTap(onBus: 0)
+            if let micSink {
+                engine.disconnectNodeInput(micSink)
+                engine.detach(micSink)
+                sinkNode = nil
+            } else {
+                inputNode?.removeTap(onBus: 0)
+            }
             engine.disconnectNodeOutput(srcNode)
             engine.detach(srcNode)
             self.sourceNode = nil
@@ -522,7 +624,13 @@ public final class MacAudioEngine: @unchecked Sendable {
         for player in testPlayers.values { player.stop(); engine.detach(player) }
         testPlayers.removeAll()
 
-        if currentMode?.input == true { engine.inputNode.removeTap(onBus: 0) }
+        if let sink = sinkNode {
+            engine.disconnectNodeInput(sink)
+            engine.detach(sink)
+            sinkNode = nil
+        } else if currentMode?.input == true {
+            engine.inputNode.removeTap(onBus: 0)
+        }
         if let srcNode = sourceNode {
             engine.disconnectNodeOutput(srcNode)
             engine.detach(srcNode)
@@ -677,42 +785,18 @@ public final class MacAudioEngine: @unchecked Sendable {
         }
     }
 
-    nonisolated private static func installTap(on node: AVAudioNode, handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void) {
+    nonisolated private static func installTap(on node: AVAudioNode, processor: MicProcessor) {
         node.installTap(onBus: 0, bufferSize: 960, format: nil) { buffer, _ in
-            handler(buffer)
+            let frames = Int(buffer.frameLength)
+            processor.process(list: buffer.audioBufferList, frames: frames, rate: UInt32(buffer.format.sampleRate))
         }
     }
 
-    nonisolated private static let captureChunkFrames = 4096
-
-    nonisolated private func processMicBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard let channelData = buffer.floatChannelData else { return }
-        let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0 else { return }
-        flow.captured.add(1, ordering: .relaxed)
-
-        let samplesPtr = channelData[0]
-        var sumSquares: Float = 0.0
-        let amp = self.captureConfig.amplification
-
-        for i in 0..<frameCount { let sample = samplesPtr[i] * amp; sumSquares += sample * sample }
-        let rms = sqrt(sumSquares / Float(frameCount))
-        let db = 20.0 * log10(max(rms, 1e-5))
-        let now = CACurrentMediaTime()
-        let result = self.transmitState.processAudio(db: db, now: now)
-        // Taps deliver large buffers (about 100 ms, so ~9600 frames at
-        // 96 kHz) while the Rust capture block holds at most 8192 frames and
-        // drops anything bigger. Hand it over in smaller chunks.
-        let rate = UInt32(buffer.format.sampleRate)
-        let target: Int32 = result.shouldTransmit ? Int32(result.target ?? 0) : -1
-        var offset = 0
-        while offset < frameCount {
-            let chunk = min(Self.captureChunkFrames, frameCount - offset)
-            swimble_audio_capture(endpoint.handle, samplesPtr + offset, UInt32(chunk), rate, amp, target)
-            offset += chunk
+    nonisolated private static func createSinkNode(processor: MicProcessor, rate: UInt32) -> AVAudioSinkNode {
+        AVAudioSinkNode { _, frameCount, list -> OSStatus in
+            processor.process(list: list, frames: Int(frameCount), rate: rate)
+            return noErr
         }
-
-
     }
 }
 
