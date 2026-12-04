@@ -490,7 +490,9 @@ private struct SUIButtonView: View {
                         .font(.caption.bold())
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .fixedSize(horizontal: true, vertical: false)
+                        // HUD/overlay glass never wraps or truncates; elsewhere a
+                        // "glass" button may still truncate.
+                        .fixedSize(horizontal: env.isGlass, vertical: false)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .contentShape(Capsule())

@@ -232,15 +232,8 @@ public struct FloatingVoiceHUD: View {
                 // indicator for plugins bound to this window.
                 let pluginConn = store.pluginConnection
                 if let pluginConn {
-                    let hudSlot = PluginSlotKey.connectionSlot("hud", conn: pluginConn)
-                    // Full labels when they fit, icons only in a narrow window.
-                    ViewThatFits(in: .horizontal) {
-                        PluginSlotStack(slot: hudSlot, axis: .horizontal, spacing: 8)
-                            .fixedSize(horizontal: true, vertical: false)
-                        PluginSlotStack(slot: hudSlot, axis: .horizontal, spacing: 8)
-                            .labelStyle(.iconOnly)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
+                    PluginSlotStack(slot: PluginSlotKey.connectionSlot("hud", conn: pluginConn), axis: .horizontal, spacing: 8)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 // One chip per plugin, whatever number of streams it declared.
                 ForEach(PluginCenter.shared.captureChipGroups) { group in

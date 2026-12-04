@@ -17,6 +17,18 @@ public struct ServerSplitView: View {
     /// This window's host connection id, nil while disconnected.
     private var pluginConn: Int32? { store.pluginConnection }
 
+    /// Whether every `status` tree is display-only (no controls, links or menus).
+    private var statusSlotIsPassive: Bool {
+        PluginCenter.shared.trees(forSlot: "status").allSatisfy { entry in
+            SUIDocumentCache.shared.document(for: entry.tree)?.root.containsInteractive != true
+        }
+    }
+
+    private func openPluginSettings() {
+        store.selectedSettingsTab = .plugins
+        openSettings()
+    }
+
     private func pluginSlot(_ kind: String) -> String? {
         pluginConn.map { PluginSlotKey.connectionSlot(kind, conn: $0) }
     }
@@ -109,17 +121,22 @@ public struct ServerSplitView: View {
             // Plugin status chips (`status` slot).
             if !PluginCenter.shared.trees(forSlot: "status").isEmpty {
                 ToolbarItem(placement: .status) {
-                    // Status badges are passive in sui/1; clicking the chip
-                    // opens Settings ▸ Plugins so it never looks dead.
-                    Button {
-                        store.selectedSettingsTab = .plugins
-                        openSettings()
-                    } label: {
+                    if statusSlotIsPassive {
+                        // Badges and labels do nothing on their own; clicking
+                        // the chip opens Settings ▸ Plugins so it never looks dead.
+                        Button(action: openPluginSettings) {
+                            PluginSlotStack(slot: "status", axis: .horizontal, spacing: 6)
+                                .contentShape(.capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Plugin settings")
+                    } else {
+                        // Plugin controls keep their own clicks.
                         PluginSlotStack(slot: "status", axis: .horizontal, spacing: 6)
-                            .contentShape(.capsule)
+                            .contextMenu {
+                                Button("Plugin Settings…", action: openPluginSettings)
+                            }
                     }
-                    .buttonStyle(.plain)
-                    .help("Plugin settings")
                 }
                 .sharedBackgroundVisibility(.hidden)
             }

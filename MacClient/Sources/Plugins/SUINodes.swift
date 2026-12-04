@@ -70,6 +70,12 @@ public struct SUINode: Identifiable, Hashable, Sendable {
 
     public var kind: SUINodeKind { SUINodeKind(rawValue: type) ?? .unknown }
 
+    /// True when this node or a descendant takes clicks or input (controls,
+    /// links, menus), i.e. it must not be placed inside another button.
+    public var containsInteractive: Bool {
+        kind.isInteractive || kind == .link || kind == .menu || children.contains { $0.containsInteractive }
+    }
+
     public subscript(key: String) -> PluginJSON? { props[key] }
 
     public func string(_ key: String) -> String? { props[key]?.stringValue }
