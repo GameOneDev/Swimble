@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 const CAPACITY: usize = 8192;
+/// Largest capture callback accepted (split into CAPACITY blocks): 1 s at 384 kHz.
+const MAX_CAPTURE_FRAMES: usize = 384_000;
 pub struct Capture {
     pub samples: [f32; CAPACITY],
     pub len: usize,
@@ -121,7 +123,7 @@ pub unsafe extern "C" fn swimble_audio_capture(
         if !p.active.load(Ordering::Acquire)
             || samples.is_null()
             || len == 0
-            || len as usize > CAPACITY
+            || len as usize > MAX_CAPTURE_FRAMES
             || !(8000..=384000).contains(&rate)
             || !gain.is_finite()
         {
@@ -131,24 +133,27 @@ pub unsafe extern "C" fn swimble_audio_capture(
             p.overruns.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let mut block = Capture {
-            samples: [0.0; CAPACITY],
-            len: len as usize,
-            rate,
-            target,
-        };
-        for (out, &sample) in block.samples[..len as usize]
-            .iter_mut()
-            .zip(std::slice::from_raw_parts(samples, len as usize))
-        {
-            *out = if sample.is_finite() {
-                (sample * gain).clamp(-1.0, 1.0)
-            } else {
-                0.0
+        // Hardware buffers can exceed one block (taps deliver ~100 ms, so
+        // 9600 frames at 96 kHz); split them instead of dropping them.
+        let input = std::slice::from_raw_parts(samples, len as usize);
+        for part in input.chunks(CAPACITY) {
+            let mut block = Capture {
+                samples: [0.0; CAPACITY],
+                len: part.len(),
+                rate,
+                target,
             };
-        }
-        if (&mut *p.capture.get()).push(block).is_err() {
-            p.overruns.fetch_add(1, Ordering::Relaxed);
+            for (out, &sample) in block.samples[..part.len()].iter_mut().zip(part) {
+                *out = if sample.is_finite() {
+                    (sample * gain).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            if (&mut *p.capture.get()).push(block).is_err() {
+                p.overruns.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
         }
         p.capture_busy.store(false, Ordering::Release);
     }));
@@ -370,6 +375,26 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_splits_buffers_larger_than_one_block() {
+        let port = AudioPort::new();
+        port.active.store(true, Ordering::Release);
+        let handle = Arc::as_ptr(&port) as u64;
+        // A 96 kHz tap buffer of ~100 ms is bigger than one block.
+        let input = vec![0.25f32; 9600];
+        unsafe { swimble_audio_capture(handle, input.as_ptr(), 9600, 96000, 2.0, 3) };
+        let mut consumer = port.input.lock().unwrap();
+        let mut total = 0;
+        let mut blocks = 0;
+        while let Ok(block) = consumer.pop() {
+            assert_eq!((block.rate, block.target), (96000, 3));
+            assert!(block.samples[..block.len].iter().all(|&s| s == 0.5));
+            total += block.len;
+            blocks += 1;
+        }
+        assert_eq!((total, blocks), (9600, 2));
+        assert_eq!(port.overruns.load(Ordering::Relaxed), 0);
+    }
     #[test]
     fn stateful_resampling_preserves_duration_across_variable_blocks() {
         let mut converter = SincFixedIn::<f32>::new(

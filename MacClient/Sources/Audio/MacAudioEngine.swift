@@ -683,6 +683,8 @@ public final class MacAudioEngine: @unchecked Sendable {
         }
     }
 
+    nonisolated private static let captureChunkFrames = 4096
+
     nonisolated private func processMicBuffer(_ buffer: AVAudioPCMBuffer) {
         guard let channelData = buffer.floatChannelData else { return }
         let frameCount = Int(buffer.frameLength)
@@ -698,8 +700,17 @@ public final class MacAudioEngine: @unchecked Sendable {
         let db = 20.0 * log10(max(rms, 1e-5))
         let now = CACurrentMediaTime()
         let result = self.transmitState.processAudio(db: db, now: now)
-        swimble_audio_capture(endpoint.handle, samplesPtr, UInt32(frameCount), UInt32(buffer.format.sampleRate), amp,
-                              result.shouldTransmit ? Int32(result.target ?? 0) : -1)
+        // Taps deliver large buffers (about 100 ms, so ~9600 frames at
+        // 96 kHz) while the Rust capture block holds at most 8192 frames and
+        // drops anything bigger. Hand it over in smaller chunks.
+        let rate = UInt32(buffer.format.sampleRate)
+        let target: Int32 = result.shouldTransmit ? Int32(result.target ?? 0) : -1
+        var offset = 0
+        while offset < frameCount {
+            let chunk = min(Self.captureChunkFrames, frameCount - offset)
+            swimble_audio_capture(endpoint.handle, samplesPtr + offset, UInt32(chunk), rate, amp, target)
+            offset += chunk
+        }
 
 
     }
