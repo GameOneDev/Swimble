@@ -149,6 +149,7 @@ public final class MacAudioEngine: @unchecked Sendable {
     public func selectDevices(input: String, output: String) {
         guard selectedInputUID != input || selectedOutputUID != output else { return }
         selectedInputUID = input; selectedOutputUID = output
+        sinkCaptureFailed = false
         if isRunning { restartForHardwareChange() }
     }
     public func restartForHardwareChange() {
@@ -351,6 +352,7 @@ public final class MacAudioEngine: @unchecked Sendable {
     public func applyVoiceProcessingConfig() {
         // The echo cancellation setting changed: allow VPIO again.
         voiceProcessingFailed = false
+        sinkCaptureFailed = false
         guard isRunning else { return }
         // VoiceProcessingIO changes require rebuilding a stopped graph.
         stop()
@@ -412,6 +414,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         statusNote = nil
         var lastFailure: Error?
         for (index, mode) in modes.enumerated() {
+            if mode.voiceProcessing && voiceProcessingFailed { continue }
             // Always start from a fresh engine: an engine whose I/O unit had
             // voice processing or a failed device change can stay broken.
             rebuildEngine()
@@ -423,7 +426,9 @@ public final class MacAudioEngine: @unchecked Sendable {
                 scheduleWatchdog(micStatus: micStatus, wouldRoute: wouldRoute)
                 return
             } catch {
-                if mode.voiceProcessing { voiceProcessingFailed = true }
+                // A sink-mode failure may be the sink's fault; the tap
+                // variant of the same mode decides about voice processing.
+                if mode.voiceProcessing && !mode.sinkCapture { voiceProcessingFailed = true }
                 lastFailure = error
                 audioLog.error("Audio start failed (\(mode.description, privacy: .public)): \(String(describing: error), privacy: .public)")
             }
@@ -486,7 +491,7 @@ public final class MacAudioEngine: @unchecked Sendable {
             if inputStalled && !outputStalled { remaining.removeAll { !$0.input } }
             if outputStalled && !inputStalled && mode.input { remaining.removeAll { !$0.input } }
             if outputStalled && mode.voiceProcessing { self.voiceProcessingFailed = true }
-            if inputStalled && !outputStalled && mode.sinkCapture {
+            if inputStalled && !outputStalled && mode.sinkCapture && !self.sinkCaptureFailed {
                 // Same setup with a tap next; keep using taps afterwards.
                 self.sinkCaptureFailed = true
                 var tap = mode; tap.sinkCapture = false
@@ -549,7 +554,8 @@ public final class MacAudioEngine: @unchecked Sendable {
             let format = inputNode.outputFormat(forBus: 0)
             // A zero format means no usable input device; installing a tap
             // on it raises an Objective-C exception.
-            guard format.sampleRate > 0, format.channelCount > 0 else {
+            // MicProcessor reads Float32 samples.
+            guard format.sampleRate > 0, format.channelCount > 0, format.commonFormat == .pcmFormatFloat32 else {
                 throw AudioEngineError.invalidInputFormat(format.description)
             }
             captureFormat = format

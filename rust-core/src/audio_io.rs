@@ -43,7 +43,7 @@ unsafe impl Sync for AudioPort {}
 impl AudioPort {
     pub fn new() -> Arc<Self> {
         // Sink-node capture delivers a block every I/O cycle (~3-10 ms);
-        // 64 blocks keep >= ~200 ms of headroom for a stalled worker.
+        // 64 blocks keep roughly 100-600 ms of headroom for a stalled worker.
         let (cp, cc) = rtrb::RingBuffer::new(64);
         let (sp, sc) = rtrb::RingBuffer::new(9600 * 2);
         Arc::new(Self {
