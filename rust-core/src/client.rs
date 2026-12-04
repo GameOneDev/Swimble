@@ -12,9 +12,9 @@ use crate::crypt_ocb2::CryptStateOCB2;
 use crate::framing::{
     read_packet, write_raw_packet, TYPE_ACL, TYPE_AUTHENTICATE, TYPE_BAN_LIST, TYPE_CHANNEL_REMOVE,
     TYPE_CHANNEL_STATE, TYPE_CRYPT_SETUP, TYPE_PERMISSION_DENIED, TYPE_PERMISSION_QUERY, TYPE_PING,
-    TYPE_REJECT, TYPE_REQUEST_BLOB, TYPE_SERVER_CONFIG, TYPE_SERVER_SYNC, TYPE_TEXT_MESSAGE,
-    TYPE_UDP_TUNNEL, TYPE_USER_LIST, TYPE_USER_REMOVE, TYPE_USER_STATE, TYPE_USER_STATS,
-    TYPE_VERSION, TYPE_VOICE_TARGET,
+    TYPE_PLUGIN_DATA, TYPE_QUERY_USERS, TYPE_REJECT, TYPE_REQUEST_BLOB, TYPE_SERVER_CONFIG,
+    TYPE_SERVER_SYNC, TYPE_TEXT_MESSAGE, TYPE_UDP_TUNNEL, TYPE_USER_LIST, TYPE_USER_REMOVE,
+    TYPE_USER_STATE, TYPE_USER_STATS, TYPE_VERSION, TYPE_VOICE_TARGET,
 };
 use crate::proto;
 use crate::state::ClientState;
@@ -24,7 +24,8 @@ use crate::voice_packet::{
 };
 use crate::{
     BanEntryInfo, ChannelInfo, ChatMessage, ConnectionErrorKind, ConnectionStatus, GatedHandler,
-    MumbleEventHandler, PacketStats, RegisteredUser, ServerConnectionInfo, UserInfo, UserStatsInfo, VoiceTargetConfig,
+    MumbleEventHandler, PacketStats, RegisteredUser, ServerConnectionInfo, UserInfo, UserStatsInfo,
+    VoiceTargetConfig,
 };
 
 fn is_ipv4_mapped(addr: &[u8]) -> bool {
@@ -112,7 +113,12 @@ async fn write_packet_bounded<W: AsyncWriteExt + Unpin>(
 ) -> std::io::Result<()> {
     tokio::time::timeout(limit, write_raw_packet(writer, type_id, payload))
         .await
-        .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "write timed out")))
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "write timed out",
+            ))
+        })
 }
 
 fn classify_connect_error(e: &std::io::Error) -> ConnectionErrorKind {
@@ -198,6 +204,12 @@ pub struct MumbleClient {
     generation: Arc<AtomicU64>,
     handshake_timeout_ms: AtomicU64,
     write_timeout_ms: AtomicU64,
+    /// Plugin-host handle of the current connection (see `ClientHostConn`).
+    host_conn: RwLock<Option<Arc<ClientHostConn>>>,
+    /// User-composed chat queue (runs the outgoing plugin filters in order).
+    chat_tx: RwLock<Option<mpsc::UnboundedSender<proto::TextMessage>>>,
+    /// Window title reported to plugins (defaults to the host name).
+    plugin_title: Arc<RwLock<String>>,
 }
 
 #[uniffi::export]
@@ -237,6 +249,9 @@ impl MumbleClient {
             generation: Arc::new(AtomicU64::new(0)),
             handshake_timeout_ms: AtomicU64::new(DEFAULT_HANDSHAKE_TIMEOUT_MS),
             write_timeout_ms: AtomicU64::new(DEFAULT_WRITE_TIMEOUT_MS),
+            host_conn: RwLock::new(None),
+            chat_tx: RwLock::new(None),
+            plugin_title: Arc::new(RwLock::new(String::new())),
         })
     }
 
@@ -286,7 +301,8 @@ impl MumbleClient {
             mine: my_gen,
         });
         let generation_arc = Arc::clone(&self.generation);
-        let handshake_timeout = Duration::from_millis(self.handshake_timeout_ms.load(Ordering::Relaxed));
+        let handshake_timeout =
+            Duration::from_millis(self.handshake_timeout_ms.load(Ordering::Relaxed));
         let write_timeout = Duration::from_millis(self.write_timeout_ms.load(Ordering::Relaxed));
         let audio_port_arc = Arc::clone(&self.audio_port);
         let ping_stats = Arc::new(Mutex::new(crate::ping::PingStats::default()));
@@ -307,6 +323,49 @@ impl MumbleClient {
         let force_tcp = Arc::clone(&self.force_tcp);
         let hide_os = self.hide_os.load(Ordering::Relaxed);
         let os_version = self.os_version.read().unwrap().clone();
+
+        // Plugin host handle for this connection; registered once the
+        // handshake was sent, retired on teardown.
+        let host_conn = ClientHostConn::new(
+            Arc::clone(&self.generation),
+            my_gen,
+            Arc::clone(&self.state),
+            cmd_tx.clone(),
+            Arc::clone(&self.tokens),
+            Arc::clone(&self.plugin_title),
+            host.clone(),
+            port,
+            clock,
+        );
+        *self.host_conn.write().unwrap() = Some(Arc::clone(&host_conn));
+        // User-composed chat goes through the outgoing plugin filters, in order.
+        let (chat_tx, mut chat_rx) = mpsc::unbounded_channel::<proto::TextMessage>();
+        *self.chat_tx.write().unwrap() = Some(chat_tx);
+        {
+            let hc_chat = Arc::clone(&host_conn);
+            let handler_chat = Arc::clone(&handler_arc);
+            let mut chat_shutdown = shutdown_rx.clone();
+            self.runner.spawn(async move {
+                loop {
+                    tokio::select! {
+                        msg = chat_rx.recv() => match msg {
+                            Some(msg) => match hc_chat.send_user_text(msg).await {
+                                // Echo what was actually sent (after the filters) so the
+                                // UI shows the filtered text; nothing when a filter dropped it.
+                                Ok(Some(sent)) => handler_chat.on_chat_message(hc_chat.sent_chat_message(&sent)),
+                                Ok(None) => {}
+                                Err(reason) => {
+                                    handler_chat.on_command_failed(command_name(TYPE_TEXT_MESSAGE), reason);
+                                }
+                            },
+                            None => break,
+                        },
+                        _ = chat_shutdown.changed() => break,
+                    }
+                }
+            });
+        }
+        let hc_task = host_conn;
 
         self.runner.spawn(async move {
             let endpoints = tokio::select! {
@@ -376,7 +435,17 @@ impl MumbleClient {
                 .negotiated_cipher_suite()
                 .map(|cs| format!("{:?}", cs.suite()))
                 .unwrap_or_else(|| "TLS_AES_256_GCM_SHA384".to_string());
-            state_arc.write().unwrap().server_info.tls_cipher = cipher_name;
+            let server_cert_sha1 = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .map(|cert| cert_sha1_hex(cert.as_ref()));
+            {
+                let mut st = state_arc.write().unwrap();
+                st.server_info.tls_cipher = cipher_name;
+                st.server_cert_sha1_hex = server_cert_sha1;
+            }
 
             // UDP must go to the exact peer that accepted TCP (not a fresh DNS lookup,
             // which may pick a different address or family).
@@ -414,6 +483,15 @@ impl MumbleClient {
                 report_failure(&generation_arc, my_gen, &state_arc, &handler_arc, ConnectionErrorKind::Io,
                     format!("Failed to send authentication to server: {e}"));
                 return;
+            }
+
+            // Plugin host: the connection exists from here on. The guard
+            // still reports `ServerDisconnected` if this task ends abnormally.
+            let _host_guard = HostConnGuard(Arc::clone(&hc_task));
+            if generation_arc.load(Ordering::SeqCst) == my_gen && !*shutdown_rx.borrow() {
+                let conn = hc_task.register();
+                hc_task.refresh();
+                hc_task.post_all(vec![HostEvent::ServerConnected { conn }]);
             }
 
             // TCP Heartbeat task: sends TCP Ping every 5 seconds
@@ -467,6 +545,7 @@ impl MumbleClient {
             let cmd_tx_link = cmd_tx.clone();
             let handler_timeout = Arc::clone(&handler_arc);
             let state_timeout = Arc::clone(&state_arc);
+            let hc_timeout = Arc::clone(&hc_task);
             let mut timeout_shutdown_rx = shutdown_rx.clone();
             runner_arc.spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(100));
@@ -490,8 +569,10 @@ impl MumbleClient {
                             };
                             for (session_id, is_talking, talking_state) in events {
                                 state_timeout.write().unwrap().set_user_talking(session_id, is_talking, talking_state);
+                                hc_timeout.talking_changed(session_id, talking_state);
                                 handler_timeout.on_user_talking_changed(session_id, is_talking, talking_state);
                             }
+                            hc_timeout.sweep();
                         }
                         _ = timeout_shutdown_rx.changed() => {
                             break;
@@ -647,6 +728,7 @@ impl MumbleClient {
                                         state.is_synced = true;
                                         if let Some(max_band) = sync.max_bandwidth {
                                             state.server_info.max_bandwidth_kbps = max_band / 1000;
+                                            state.max_bandwidth_bps = max_band;
                                             mixer_arc.lock().unwrap().set_server_bandwidth(max_band);
                                         }
                                         if let Some(ref welcome) = sync.welcome_text {
@@ -656,6 +738,12 @@ impl MumbleClient {
                                         }
                                         (state.server_info.clone(), sync.welcome_text)
                                     };
+                                    // Initial state (UserAdded/ChannelAdded/ChannelEntered)
+                                    // was posted as it arrived, before this.
+                                    hc_task.refresh();
+                                    if let Some(conn) = hc_task.id() {
+                                        hc_task.post_all(vec![HostEvent::ServerSynchronized { conn }]);
+                                    }
                                     handler_arc.on_connection_status_changed(ConnectionStatus::Connected);
                                     handler_arc.on_server_connection_info_updated(info);
 
@@ -691,11 +779,23 @@ impl MumbleClient {
                             }
                             TYPE_CHANNEL_STATE => {
                                 if let Ok(cstate) = proto::ChannelState::decode(&packet.payload[..]) {
-                                    let (ch_event_msg, channels) = {
+                                    let (ch_event_msg, channels, host_events) = {
                                         let mut state = state_arc.write().unwrap();
                                         let is_new = cstate.channel_id.map(|cid| !state.channels.contains_key(&cid)).unwrap_or(false);
                                         let prev_name = cstate.channel_id.and_then(|cid| state.channels.get(&cid).map(|c| c.name.clone()));
+                                        let prev = cstate.channel_id.and_then(|cid| state.channels.get(&cid).cloned()
+                                            .map(|c| (c, state.channel_blobs.get(&cid).cloned().unwrap_or_default())));
                                         state.update_channel(cstate.clone());
+                                        let host_events = match (hc_task.id(), cstate.channel_id) {
+                                            (Some(conn), Some(cid)) => match state.channels.get(&cid) {
+                                                Some(now) => {
+                                                    let blobs = state.channel_blobs.get(&cid).cloned().unwrap_or_default();
+                                                    channel_state_events(conn, prev.as_ref().map(|(c, b)| (c, b)), (now, &blobs))
+                                                }
+                                                None => Vec::new(),
+                                            },
+                                            _ => Vec::new(),
+                                        };
                                         let current_name = cstate.channel_id.and_then(|cid| state.channels.get(&cid).map(|c| c.name.clone())).unwrap_or_default();
 
                                         let msg = if state.is_synced {
@@ -717,8 +817,10 @@ impl MumbleClient {
                                         } else {
                                             None
                                         };
-                                        (msg, state.channels_list())
+                                        (msg, state.channels_list(), host_events)
                                     };
+                                    hc_task.refresh_if_synced();
+                                    hc_task.post_all(host_events);
                                     if let Some(msg) = ch_event_msg {
                                         let timestamp = SystemTime::now()
                                             .duration_since(UNIX_EPOCH)
@@ -752,17 +854,21 @@ impl MumbleClient {
                             }
                             TYPE_CHANNEL_REMOVE => {
                                 if let Ok(cremove) = proto::ChannelRemove::decode(&packet.payload[..]) {
-                                    let (ch_event_msg, channels) = {
+                                    let (ch_event_msg, channels, removed) = {
                                         let mut state = state_arc.write().unwrap();
                                         let ch_name = state.channels.get(&cremove.channel_id).map(|c| c.name.clone());
-                                        state.remove_channel(cremove.channel_id);
+                                        let removed = state.remove_channel(cremove.channel_id).is_some();
                                         let msg = if state.is_synced {
                                             ch_name.map(|name| format!("Channel '{}' removed.", name))
                                         } else {
                                             None
                                         };
-                                        (msg, state.channels_list())
+                                        (msg, state.channels_list(), removed)
                                     };
+                                    hc_task.refresh_if_synced();
+                                    if let (true, Some(conn)) = (removed, hc_task.id()) {
+                                        hc_task.post_all(vec![HostEvent::ChannelRemoved { conn, channel: cremove.channel_id as i32 }]);
+                                    }
                                     if let Some(msg) = ch_event_msg {
                                         let timestamp = SystemTime::now()
                                             .duration_since(UNIX_EPOCH)
@@ -783,11 +889,12 @@ impl MumbleClient {
                             }
                             TYPE_USER_STATE => {
                                 if let Ok(ustate) = proto::UserState::decode(&packet.payload[..]) {
-                                    let (user_event_msg, users) = {
+                                    let (user_event_msg, users, host_events) = {
                                         let mut state = state_arc.write().unwrap();
                                         let my_session = state.my_session;
                                         let session = ustate.session.unwrap_or(0);
                                         let prev_user = state.users.get(&session).cloned();
+                                        let prev_blobs = state.user_blobs.get(&session).cloned().unwrap_or_default();
                                         let is_synced = state.is_synced;
                                         let target_name = prev_user.as_ref().map(|u| u.name.clone())
                                             .or_else(|| ustate.name.clone())
@@ -898,9 +1005,18 @@ impl MumbleClient {
                                             }
                                         }
 
-                                        state.update_user(ustate.clone());
-                                        (msg, state.users_list())
+                                        let now_user = state.update_user(ustate.clone());
+                                        let host_events = match hc_task.id() {
+                                            Some(conn) => {
+                                                let blobs = state.user_blobs.get(&session).cloned().unwrap_or_default();
+                                                user_state_events(conn, prev_user.as_ref().map(|u| (u, &prev_blobs)), (&now_user, &blobs))
+                                            }
+                                            None => Vec::new(),
+                                        };
+                                        (msg, state.users_list(), host_events)
                                     };
+                                    hc_task.refresh_if_synced();
+                                    hc_task.post_all(host_events);
                                     if let Some(msg) = user_event_msg {
                                         let timestamp = SystemTime::now()
                                             .duration_since(UNIX_EPOCH)
@@ -1028,16 +1144,39 @@ impl MumbleClient {
                                     };
                                     handler_arc.on_chat_message(chat);
 
-                                    let users = {
+                                    let (users, removed) = {
                                         let mut state = state_arc.write().unwrap();
-                                        state.remove_user(uremove.session);
-                                        state.users_list()
+                                        let removed = state.remove_user(uremove.session).is_some();
+                                        (state.users_list(), removed)
                                     };
+                                    hc_task.refresh_if_synced();
+                                    if let (true, Some(conn)) = (removed, hc_task.id()) {
+                                        hc_task.post_all(vec![HostEvent::UserRemoved { conn, user: uremove.session }]);
+                                    }
                                     handler_arc.on_users_updated(users);
                                 }
                             }
                             TYPE_TEXT_MESSAGE => {
-                                if let Ok(tmsg) = proto::TextMessage::decode(&packet.payload[..]) {
+                                if let Ok(mut tmsg) = proto::TextMessage::decode(&packet.payload[..]) {
+                                    // Plugin filters may rewrite or drop it; awaited with a
+                                    // short bound inside this task (never blocking a worker).
+                                    if let Some(conn) = hc_task.id() {
+                                        let rx = crate::plugin_host::ext::services::chat::filter_incoming(conn, tmsg.actor, &tmsg.message);
+                                        match await_filter(rx, CHAT_FILTER_TIMEOUT).await {
+                                            FilterOutcome::Pass => {}
+                                            FilterOutcome::Replace(html) => tmsg.message = html,
+                                            FilterOutcome::Drop => continue,
+                                        }
+                                        hc_task.post_all(vec![HostEvent::TextMessage {
+                                            conn,
+                                            actor: tmsg.actor,
+                                            channels: tmsg.channel_id.iter().map(|c| *c as i32).collect(),
+                                            trees: tmsg.tree_id.iter().map(|c| *c as i32).collect(),
+                                            users: tmsg.session.clone(),
+                                            html: Arc::from(tmsg.message.as_str()),
+                                            outgoing: false,
+                                        }]);
+                                    }
                                     let sender_session = tmsg.actor.unwrap_or(0);
                                     let sender_name = {
                                         let state = state_arc.read().unwrap();
@@ -1070,6 +1209,7 @@ impl MumbleClient {
                                     modern_voice.store(supports_modern, Ordering::Relaxed);
                                     let info = {
                                         let mut state = state_arc.write().unwrap();
+                                        state.server_version_num = crate::state::version_triple(ver.version_v1, ver.version_v2);
                                         if let Some(rel) = ver.release {
                                             state.server_info.server_version = rel;
                                         } else if let Some(v1) = ver.version_v1 {
@@ -1083,6 +1223,7 @@ impl MumbleClient {
                                         }
                                         state.server_info.clone()
                                     };
+                                    hc_task.refresh();
                                     handler_arc.on_server_connection_info_updated(info);
                                 }
                             }
@@ -1092,8 +1233,12 @@ impl MumbleClient {
                                         let mut state = state_arc.write().unwrap();
                                         if let Some(max_band) = cfg.max_bandwidth {
                                             state.server_info.max_bandwidth_kbps = max_band / 1000;
+                                            state.max_bandwidth_bps = max_band;
                                             mixer_arc.lock().unwrap().set_server_bandwidth(max_band);
                                         }
+                                        if let Some(len) = cfg.message_length { state.max_message_length = len; }
+                                        if let Some(len) = cfg.image_message_length { state.max_image_length = len; }
+                                        if let Some(html) = cfg.allow_html { state.allow_html = Some(html); }
                                         let new_welcome = if let Some(ref welcome) = cfg.welcome_text {
                                             let trimmed = welcome.trim();
                                             if !trimmed.is_empty() && trimmed != state.server_info.welcome_text.trim() {
@@ -1121,6 +1266,7 @@ impl MumbleClient {
                                         }
                                         (state.server_info.clone(), new_welcome)
                                     };
+                                    hc_task.refresh();
                                     handler_arc.on_server_connection_info_updated(info);
 
                                     if let Some(welcome) = new_welcome {
@@ -1176,6 +1322,8 @@ impl MumbleClient {
                                     };
                                     handler_arc.on_ping_updated(tcp_ms, udp_ms, !using_udp);
                                     handler_arc.on_server_connection_info_updated(info);
+                                    // Resolves plugin server actions queued before this ping.
+                                    hc_task.on_ping(ping.timestamp);
                                 }
                             }
                             TYPE_CRYPT_SETUP => {
@@ -1257,6 +1405,7 @@ impl MumbleClient {
                                                     let udp_clock = clock;
                                                     let udp_gen = Arc::clone(&generation_arc);
                                                     let udp_force_tcp = Arc::clone(&force_tcp);
+                                                    let hc_udp = Arc::clone(&hc_task);
 
                                                     runner_arc.spawn(async move {
                                                         let mut buf = [0u8; 2048];
@@ -1322,6 +1471,7 @@ impl MumbleClient {
                                                                                 };
                                                                                 if let Some((sess, talking, talking_state)) = talking_change {
                                                                                     state_recv.write().unwrap().set_user_talking(sess, talking, talking_state);
+                                                                                    hc_udp.talking_changed(sess, talking_state);
                                                                                     handler_recv.on_user_talking_changed(sess, talking, talking_state);
                                                                                 }
                                                                             }
@@ -1355,12 +1505,14 @@ impl MumbleClient {
                                     };
                                     if let Some((sess, talking, talking_state)) = talking_change {
                                         state_arc.write().unwrap().set_user_talking(sess, talking, talking_state);
+                                        hc_task.talking_changed(sess, talking_state);
                                         handler_arc.on_user_talking_changed(sess, talking, talking_state);
                                     }
                                 }
                             }
                             TYPE_PERMISSION_DENIED => {
                                 if let Ok(denied) = proto::PermissionDenied::decode(&packet.payload[..]) {
+                                    hc_task.on_permission_denied(&denied);
                                     let (ch_name, target_user_name, is_self) = {
                                         let state = state_arc.read().unwrap();
                                         let ch = denied.channel_id.and_then(|cid| state.channels.get(&cid).map(|c| c.name.clone()))
@@ -1500,8 +1652,10 @@ impl MumbleClient {
                             }
                             TYPE_PERMISSION_QUERY => {
                                 if let Ok(pq) = proto::PermissionQuery::decode(&packet.payload[..]) {
-                                    {
+                                    let perm_changes: Vec<i32> = {
                                         let mut state = state_arc.write().unwrap();
+                                        let before: std::collections::HashMap<u32, Option<u32>> =
+                                            state.channels.iter().map(|(id, c)| (*id, c.permissions)).collect();
                                         if pq.flush.unwrap_or(false) {
                                             for ch in state.channels.values_mut() { ch.permissions = None; }
                                         }
@@ -1511,6 +1665,17 @@ impl MumbleClient {
                                                 ch.can_enter = perms & (0x4 | 0x1) != 0;
                                             }
                                         }
+                                        let mut changed: Vec<i32> = state.channels.iter()
+                                            .filter(|(id, c)| before.get(id).is_some_and(|p| *p != c.permissions))
+                                            .map(|(id, _)| *id as i32).collect();
+                                        changed.sort_unstable();
+                                        changed
+                                    };
+                                    hc_task.refresh_if_synced();
+                                    if let Some(conn) = hc_task.id() {
+                                        hc_task.post_all(perm_changes.into_iter().map(|channel| HostEvent::ChannelStateChanged {
+                                            conn, channel, fields: vec![ChannelField::Permissions],
+                                        }).collect());
                                     }
                                     let channels = state_arc.read().unwrap().channels_list();
                                     if pq.flush.unwrap_or(false) {
@@ -1725,6 +1890,23 @@ impl MumbleClient {
                                     handler_arc.on_user_stats_received(stats_info);
                                 }
                             }
+                            TYPE_PLUGIN_DATA => {
+                                if let Ok(msg) = proto::PluginDataTransmission::decode(&packet.payload[..]) {
+                                    if let Some(conn) = hc_task.id() {
+                                        let ev = {
+                                            let state = state_arc.read().unwrap();
+                                            plugin_data_event(conn, msg, |s| state.users.contains_key(&s))
+                                        };
+                                        // Plugins' return values are ignored (as upstream).
+                                        hc_task.post_all(ev.into_iter().collect());
+                                    }
+                                }
+                            }
+                            TYPE_QUERY_USERS => {
+                                if let Ok(reply) = proto::QueryUsers::decode(&packet.payload[..]) {
+                                    hc_task.on_query_users(&reply);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1735,6 +1917,8 @@ impl MumbleClient {
             let _ = connection_shutdown.send(true);
             writer_handle.abort();
             let _ = writer_handle.await;
+            // Plugins see `ServerDisconnected` (bounded wait) before the id is retired.
+            hc_task.teardown().await;
             if was_cancelled { return; }
             let was_synced = {
                 let mut state = state_arc.write().unwrap();
@@ -1805,6 +1989,9 @@ impl MumbleClient {
             let _ = cmd_tx.try_send(OutgoingCommand::Disconnect);
         }
         let _ = self.voice_tx.write().unwrap().take();
+        let _ = self.chat_tx.write().unwrap().take();
+        // The connection task posts `ServerDisconnected` and retires the id.
+        let _ = self.host_conn.write().unwrap().take();
         *self.crypt_state.lock().unwrap() = None;
         {
             let mut state = self.state.write().unwrap();
@@ -1870,16 +2057,12 @@ impl MumbleClient {
         });
     }
     pub fn load_positional_plugin(&self, path: String) -> String {
-        match crate::plugins::PositionalPlugin::load(path.clone()) {
-            Ok(plugin) => {
-                self.audio_mixer.lock().unwrap().plugin = Some(plugin);
-                format!("Loaded {}", path)
-            }
-            Err(error) => error,
-        }
+        // Hosted by plugin_host (loaded once, polled on plugin-main); every
+        // window's mixer reads the published frame lock-free.
+        crate::plugins::load(&path).unwrap_or_else(|error| error)
     }
     pub fn unload_positional_plugin(&self) {
-        self.audio_mixer.lock().unwrap().plugin = None;
+        crate::plugins::unload();
     }
     pub fn positioning_diagnostics(&self) -> String {
         self.audio_mixer.lock().unwrap().positioning_diagnostics()
@@ -1996,49 +2179,36 @@ impl MumbleClient {
             message,
             ..Default::default()
         };
-        self.send_proto(TYPE_TEXT_MESSAGE, &msg);
+        self.send_user_text(msg);
     }
 
     pub fn set_self_mute(&self, muted: bool) {
-        let mut undeafen = false;
-        if let Ok(mut state) = self.state.write() {
-            if let Some(sid) = state.my_session {
-                if let Some(user) = state.users.get_mut(&sid) {
-                    user.is_self_muted = muted;
-                    // Un-muting while deafened also un-deafens (Mumble client
-                    // convention). Murmur does not do this itself.
-                    if !muted && user.is_self_deafened {
-                        user.is_self_deafened = false;
-                        undeafen = true;
-                    }
-                }
-            }
-        }
+        // Un-muting while deafened also un-deafens (Mumble client
+        // convention). Murmur does not do this itself.
+        let change = apply_self_flags(&self.state, Some(muted), (!muted).then_some(false));
+        let undeafen = change
+            .as_ref()
+            .is_some_and(|(_, fields)| fields.contains(&UserField::SelfDeaf));
         let msg = proto::UserState {
             self_mute: Some(muted),
             self_deaf: undeafen.then_some(false),
             ..Default::default()
         };
         self.send_proto(TYPE_USER_STATE, &msg);
+        let hc = self.host_conn.read().ok().and_then(|g| g.clone());
+        post_self_flags(hc, change);
     }
 
     pub fn set_self_deaf(&self, deafened: bool) {
-        if let Ok(mut state) = self.state.write() {
-            if let Some(sid) = state.my_session {
-                if let Some(user) = state.users.get_mut(&sid) {
-                    user.is_self_deafened = deafened;
-                    if deafened {
-                        user.is_self_muted = true;
-                    }
-                }
-            }
-        }
+        let change = apply_self_flags(&self.state, deafened.then_some(true), Some(deafened));
         let msg = proto::UserState {
             self_deaf: Some(deafened),
             self_mute: if deafened { Some(true) } else { None },
             ..Default::default()
         };
         self.send_proto(TYPE_USER_STATE, &msg);
+        let hc = self.host_conn.read().ok().and_then(|g| g.clone());
+        post_self_flags(hc, change);
     }
 
     pub fn set_user_local_volume(&self, session_id: u32, volume_multiplier: f32) {
@@ -2056,6 +2226,27 @@ impl MumbleClient {
     /// Increments each time a connection starts or ends (for diagnostics/tests).
     pub fn connection_generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// The plugin host's id of the current connection (once the handshake
+    /// was sent), for focus tracking and tests.
+    pub fn plugin_connection_id(&self) -> Option<i32> {
+        self.host_conn
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|hc| hc.id()))
+            .map(|c| c.raw())
+    }
+
+    /// Set the window title plugins see for this client's connections.
+    pub fn set_plugin_connection_title(&self, title: String) {
+        if let Ok(mut t) = self.plugin_title.write() {
+            *t = title;
+        }
+        let hc = self.host_conn.read().ok().and_then(|g| g.clone());
+        if let Some(hc) = hc {
+            hc.refresh();
+        }
     }
 
     pub fn push_mic_pcm(&self, samples: Vec<f32>, target: Option<u8>) {
@@ -2282,7 +2473,7 @@ impl MumbleClient {
             message,
             ..Default::default()
         };
-        self.send_proto(TYPE_TEXT_MESSAGE, &msg);
+        self.send_user_text(msg);
     }
 
     pub fn set_user_priority_speaker(&self, session_id: u32, priority: bool) {
@@ -2412,9 +2603,12 @@ impl MumbleClient {
                 .and_then(|id| state.users.get(&id))
                 .is_some_and(|u| u.is_deafened || u.is_self_deafened)
         };
-        let mut mixer = self.audio_mixer.lock().unwrap();
+        // Three-phase render: plugin audio hooks run outside the mixer lock.
+        let conn = self
+            .plugin_connection_id()
+            .map(crate::plugin_host::connections::ConnId);
+        crate::audio_mixer::render_shared(&self.audio_mixer, frames, deafened, conn);
         let mut consumer = self.speaker_consumer.lock().unwrap();
-        mixer.render(frames, deafened);
         let mut out = vec![0.0; frames * 2];
         for sample in &mut out {
             *sample = consumer.pop().unwrap_or(0.0);
@@ -2575,11 +2769,40 @@ impl MumbleClient {
 }
 
 impl MumbleClient {
+    /// The local capture gate opened or closed (called from the audio
+    /// worker thread on every edge): record the local user's talking state
+    /// and post `UserTalkingStateChanged` for our own session plus
+    /// `TransmissionChanged` to plugins, as Mumble does for the local user.
+    /// Never blocks (locks are short and released before posting).
+    pub(crate) fn local_transmission_changed(&self, talking: bool) {
+        let hc = self.host_conn.read().ok().and_then(|g| g.clone());
+        if let Some(hc) = hc {
+            post_local_transmission(&hc, &self.state, talking);
+        }
+    }
+
     /// Shortens the handshake and write deadlines (used by tests; takes effect on the next connect).
     #[doc(hidden)]
     pub fn set_network_timeouts_ms(&self, handshake_ms: u64, write_ms: u64) {
-        self.handshake_timeout_ms.store(handshake_ms, Ordering::Relaxed);
+        self.handshake_timeout_ms
+            .store(handshake_ms, Ordering::Relaxed);
         self.write_timeout_ms.store(write_ms, Ordering::Relaxed);
+    }
+
+    /// Queue a user-composed text message: it passes the outgoing plugin
+    /// filters (asynchronously, in order) before it is sent.
+    fn send_user_text(&self, msg: proto::TextMessage) {
+        let failure = match self.chat_tx.read() {
+            Ok(guard) => match *guard {
+                Some(ref tx) => tx.send(msg).err().map(|_| "the connection is closed"),
+                None => Some("not connected"),
+            },
+            Err(_) => Some("internal error"),
+        };
+        if let Some(reason) = failure {
+            self.handler
+                .on_command_failed(command_name(TYPE_TEXT_MESSAGE), reason.to_string());
+        }
     }
 
     fn send_proto<M: Message>(&self, type_id: u16, msg: &M) {
@@ -2596,7 +2819,2174 @@ impl MumbleClient {
             Err(_) => Some("internal error"),
         };
         if let Some(reason) = failure {
-            self.handler.on_command_failed(command_name(type_id), reason.to_string());
+            self.handler
+                .on_command_failed(command_name(type_id), reason.to_string());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Plugin host integration
+// ---------------------------------------------------------------------------
+
+use crate::plugin_host::connections::{
+    ConnId, ConnSnapshot, HostConnection, ServerAction, TextTarget, WhisperTargetSpec,
+};
+use crate::plugin_host::events::{ChannelField, HostEvent, UserField};
+use crate::plugin_host::ext::abi::{SWIMBLE_DENIED, SWIMBLE_OK};
+use crate::plugin_host::ext::services::chat::FilterOutcome;
+use crate::plugin_host::ids::PluginId;
+use crate::plugin_host::HostError;
+use crate::state::{ChannelBlobs, UserBlobs};
+
+/// How long a connection waits for plugins to see `ServerDisconnected`.
+pub(crate) const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long incoming/outgoing chat waits for the plugin filter chain before
+/// passing the message unchanged.
+pub(crate) const CHAT_FILTER_TIMEOUT: Duration = Duration::from_millis(500);
+/// A server action whose barrier ping never came back is resolved after this.
+pub(crate) const SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Post a host event (never blocks; call with no lock held).
+fn post_host_event(ev: HostEvent) {
+    crate::plugin_host::manager().events.post(ev);
+}
+
+/// Await a chat filter outcome for at most `limit`; a timeout or a dropped
+/// sender counts as `Pass`. Never blocks a runtime worker.
+pub(crate) async fn await_filter(
+    rx: tokio::sync::oneshot::Receiver<FilterOutcome>,
+    limit: Duration,
+) -> FilterOutcome {
+    match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(outcome)) => outcome,
+        _ => FilterOutcome::Pass,
+    }
+}
+
+/// SHA-1 of a DER certificate as lower-case hex (Mumble's `getServerHash`).
+pub(crate) fn cert_sha1_hex(der: &[u8]) -> String {
+    use sha1::Digest;
+    crate::state::hex_lower(&sha1::Sha1::digest(der))
+}
+
+/// `HostEvent::ReceiveData` for a decoded `PluginDataTransmission`, or `None`
+/// when Mumble would drop it (no sender, data or dataID; unknown sender).
+pub(crate) fn plugin_data_event(
+    conn: ConnId,
+    msg: proto::PluginDataTransmission,
+    sender_known: impl Fn(u32) -> bool,
+) -> Option<HostEvent> {
+    let sender = msg.sender_session?;
+    let data = msg.data?;
+    let data_id = msg.data_id?;
+    if !sender_known(sender) {
+        return None;
+    }
+    Some(HostEvent::ReceiveData {
+        conn,
+        sender,
+        data: Arc::from(data),
+        data_id: Arc::from(data_id),
+    })
+}
+
+/// Tell plugins about an optimistic self mute/deaf change (Murmur's echo
+/// then shows no difference, so the reader would post nothing).
+/// See [`MumbleClient::local_transmission_changed`].
+pub(crate) fn post_local_transmission(
+    hc: &ClientHostConn,
+    state: &RwLock<ClientState>,
+    talking: bool,
+) {
+    let Some(conn) = hc.id() else { return };
+    let ts = if talking {
+        crate::TalkingState::Talking
+    } else {
+        crate::TalkingState::Passive
+    };
+    let me = {
+        let mut st = write_lock(state);
+        let me = st.my_session;
+        if let Some(me) = me {
+            st.set_user_talking(me, talking, ts);
+        }
+        me
+    };
+    if let Some(me) = me {
+        hc.talking_changed(me, ts);
+    }
+    hc.post_all(vec![HostEvent::TransmissionChanged {
+        conn,
+        talking,
+        mode: crate::plugin_host::manager().mirror.transmission_mode(),
+    }]);
+}
+
+fn post_self_flags(hc: Option<Arc<ClientHostConn>>, change: Option<(u32, Vec<UserField>)>) {
+    if let Some(hc) = hc {
+        hc.self_flags_changed(change);
+    }
+}
+
+/// Optimistically apply the local user's self mute/deaf flags (`None`
+/// leaves a flag as is). Returns the local session and the fields that
+/// actually changed (in `user_state_events` order), or `None` when there is
+/// no local user yet. The state lock is released on return.
+pub(crate) fn apply_self_flags(
+    state: &RwLock<ClientState>,
+    mute: Option<bool>,
+    deaf: Option<bool>,
+) -> Option<(u32, Vec<UserField>)> {
+    let mut st = write_lock(state);
+    let me = st.my_session?;
+    let u = st.users.get_mut(&me)?;
+    let mut fields = Vec::new();
+    if let Some(m) = mute {
+        if u.is_self_muted != m {
+            u.is_self_muted = m;
+            fields.push(UserField::SelfMute);
+        }
+    }
+    if let Some(d) = deaf {
+        if u.is_self_deafened != d {
+            u.is_self_deafened = d;
+            fields.push(UserField::SelfDeaf);
+        }
+    }
+    Some((me, fields))
+}
+
+/// Events for one processed `UserState`, in Mumble's order: a new user yields
+/// `UserAdded` then `ChannelEntered(prev = None)`; a move yields
+/// `ChannelExited` then `ChannelEntered`; other changes a `UserStateChanged`.
+pub(crate) fn user_state_events(
+    conn: ConnId,
+    prev: Option<(&UserInfo, &UserBlobs)>,
+    new: (&UserInfo, &UserBlobs),
+) -> Vec<HostEvent> {
+    let (user, blobs) = new;
+    let session = user.session_id;
+    let Some((old, old_blobs)) = prev else {
+        return vec![
+            HostEvent::UserAdded {
+                conn,
+                user: session,
+            },
+            HostEvent::ChannelEntered {
+                conn,
+                user: session,
+                prev: None,
+                new: user.channel_id as i32,
+            },
+        ];
+    };
+    let mut events = Vec::new();
+    let mut fields = Vec::new();
+    if old.channel_id != user.channel_id {
+        events.push(HostEvent::ChannelExited {
+            conn,
+            user: session,
+            channel: old.channel_id as i32,
+        });
+        events.push(HostEvent::ChannelEntered {
+            conn,
+            user: session,
+            prev: Some(old.channel_id as i32),
+            new: user.channel_id as i32,
+        });
+        fields.push(UserField::Channel);
+    }
+    let mut check = |changed: bool, f: UserField| {
+        if changed {
+            fields.push(f);
+        }
+    };
+    check(old.name != user.name, UserField::Name);
+    check(old.is_muted != user.is_muted, UserField::Mute);
+    check(old.is_deafened != user.is_deafened, UserField::Deaf);
+    check(old.is_self_muted != user.is_self_muted, UserField::SelfMute);
+    check(
+        old.is_self_deafened != user.is_self_deafened,
+        UserField::SelfDeaf,
+    );
+    check(
+        old.is_suppressed != user.is_suppressed,
+        UserField::Suppressed,
+    );
+    check(
+        old.is_priority_speaker != user.is_priority_speaker,
+        UserField::PrioritySpeaker,
+    );
+    check(old.is_recording != user.is_recording, UserField::Recording);
+    check(
+        old.comment != user.comment
+            || old_blobs.comment_hash != blobs.comment_hash
+            || old_blobs.comment_fetched != blobs.comment_fetched,
+        UserField::Comment,
+    );
+    check(
+        old.texture != user.texture || old_blobs.texture_hash != blobs.texture_hash,
+        UserField::Texture,
+    );
+    check(
+        old.listening_channels != user.listening_channels,
+        UserField::ListeningChannels,
+    );
+    if !fields.is_empty() {
+        events.push(HostEvent::UserStateChanged {
+            conn,
+            user: session,
+            fields,
+        });
+    }
+    events
+}
+
+/// Events for one processed `ChannelState`: `ChannelAdded` for a new
+/// channel, else `ChannelRenamed` (on a name change) and `ChannelStateChanged`.
+pub(crate) fn channel_state_events(
+    conn: ConnId,
+    prev: Option<(&ChannelInfo, &ChannelBlobs)>,
+    new: (&ChannelInfo, &ChannelBlobs),
+) -> Vec<HostEvent> {
+    let (ch, blobs) = new;
+    let id = ch.id as i32;
+    let Some((old, old_blobs)) = prev else {
+        return vec![HostEvent::ChannelAdded { conn, channel: id }];
+    };
+    let mut events = Vec::new();
+    let mut fields = Vec::new();
+    if old.name != ch.name {
+        events.push(HostEvent::ChannelRenamed { conn, channel: id });
+        fields.push(ChannelField::Name);
+    }
+    let mut check = |changed: bool, f: ChannelField| {
+        if changed {
+            fields.push(f);
+        }
+    };
+    check(old.parent_id != ch.parent_id, ChannelField::Parent);
+    check(
+        old.description != ch.description
+            || old_blobs.description_hash != blobs.description_hash
+            || old_blobs.description_fetched != blobs.description_fetched,
+        ChannelField::Description,
+    );
+    check(old.position != ch.position, ChannelField::Position);
+    check(old.links != ch.links, ChannelField::Links);
+    check(old.max_users != ch.max_users, ChannelField::MaxUsers);
+    check(old.permissions != ch.permissions, ChannelField::Permissions);
+    if !fields.is_empty() {
+        events.push(HostEvent::ChannelStateChanged {
+            conn,
+            channel: id,
+            fields,
+        });
+    }
+    events
+}
+
+fn channel_u32(id: i32) -> Result<u32, HostError> {
+    u32::try_from(id).map_err(|_| HostError::ChannelNotFound)
+}
+
+/// The protocol messages that carry out `action` for the local user `me`.
+pub(crate) fn server_action_messages(
+    action: &ServerAction,
+    me: Option<u32>,
+) -> Result<Vec<(u16, Vec<u8>)>, HostError> {
+    let me_or = || me.ok_or(HostError::NotSynchronized);
+    let user_state = |s: proto::UserState| Ok(vec![(TYPE_USER_STATE, s.encode_to_vec())]);
+    match action {
+        ServerAction::Move { session, channel } => user_state(proto::UserState {
+            session: Some(*session),
+            channel_id: Some(channel_u32(*channel)?),
+            ..Default::default()
+        }),
+        ServerAction::Mute { session, muted } => user_state(proto::UserState {
+            session: Some(*session),
+            mute: Some(*muted),
+            ..Default::default()
+        }),
+        ServerAction::Deafen { session, deafened } => user_state(proto::UserState {
+            session: Some(*session),
+            deaf: Some(*deafened),
+            ..Default::default()
+        }),
+        ServerAction::PrioritySpeaker { session, enabled } => user_state(proto::UserState {
+            session: Some(*session),
+            priority_speaker: Some(*enabled),
+            ..Default::default()
+        }),
+        ServerAction::Kick { session, reason } | ServerAction::Ban { session, reason } => {
+            let msg = proto::UserRemove {
+                session: *session,
+                actor: me,
+                reason: (!reason.is_empty()).then(|| reason.clone()),
+                ban: Some(matches!(action, ServerAction::Ban { .. })),
+                ..Default::default()
+            };
+            Ok(vec![(TYPE_USER_REMOVE, msg.encode_to_vec())])
+        }
+        ServerAction::Join { channel, password } => user_state(proto::UserState {
+            session: Some(me_or()?),
+            channel_id: Some(channel_u32(*channel)?),
+            temporary_access_tokens: password.iter().cloned().collect(),
+            ..Default::default()
+        }),
+        ServerAction::Listen { channels } | ServerAction::Unlisten { channels } => {
+            let ids = channels
+                .iter()
+                .map(|c| channel_u32(*c))
+                .collect::<Result<Vec<_>, _>>()?;
+            if ids.is_empty() {
+                return Err(HostError::InvalidArgument("no channels".into()));
+            }
+            let listen = matches!(action, ServerAction::Listen { .. });
+            user_state(proto::UserState {
+                session: Some(me_or()?),
+                listening_channel_add: if listen { ids.clone() } else { vec![] },
+                listening_channel_remove: if listen { vec![] } else { ids },
+                ..Default::default()
+            })
+        }
+        ServerAction::SetComment { html } => user_state(proto::UserState {
+            session: Some(me_or()?),
+            comment: Some(html.clone()),
+            ..Default::default()
+        }),
+        ServerAction::SetAvatar { png } => user_state(proto::UserState {
+            session: Some(me_or()?),
+            texture: Some(png.clone()),
+            ..Default::default()
+        }),
+        ServerAction::SetWhisperTarget { target_id, targets } => {
+            if !(1..=30).contains(target_id) {
+                return Err(HostError::InvalidArgument(format!(
+                    "whisper target id {target_id} not in 1..=30"
+                )));
+            }
+            let targets = targets
+                .iter()
+                .map(|t| match t {
+                    WhisperTargetSpec::Users(users) => Ok(proto::voice_target::Target {
+                        session: users.clone(),
+                        ..Default::default()
+                    }),
+                    WhisperTargetSpec::Channel {
+                        id,
+                        links,
+                        children,
+                        group,
+                    } => Ok(proto::voice_target::Target {
+                        session: vec![],
+                        channel_id: Some(channel_u32(*id)?),
+                        group: group.clone(),
+                        links: Some(*links),
+                        children: Some(*children),
+                    }),
+                })
+                .collect::<Result<Vec<_>, HostError>>()?;
+            let msg = proto::VoiceTarget {
+                id: Some(*target_id),
+                targets,
+            };
+            Ok(vec![(TYPE_VOICE_TARGET, msg.encode_to_vec())])
+        }
+        ServerAction::QueryUsers { ids, names } => {
+            if ids.is_empty() && names.is_empty() {
+                return Err(HostError::InvalidArgument("empty query".into()));
+            }
+            let msg = proto::QueryUsers {
+                ids: ids.clone(),
+                names: names.clone(),
+            };
+            Ok(vec![(TYPE_QUERY_USERS, msg.encode_to_vec())])
+        }
+    }
+}
+
+/// Sessions a `PermissionDenied` for `action` may name: Murmur names the
+/// user lacking the permission, usually the actor (us), sometimes the target
+/// (e.g. `Enter` for a moved user).
+fn action_sessions(action: &ServerAction, me: Option<u32>) -> Vec<u32> {
+    let mut v: Vec<u32> = me.into_iter().collect();
+    if let ServerAction::Move { session, .. }
+    | ServerAction::Mute { session, .. }
+    | ServerAction::Deafen { session, .. }
+    | ServerAction::Kick { session, .. }
+    | ServerAction::Ban { session, .. }
+    | ServerAction::PrioritySpeaker { session, .. } = action
+    {
+        if !v.contains(session) {
+            v.push(*session);
+        }
+    }
+    v
+}
+
+/// One server action waiting for its outcome.
+#[derive(Clone, Debug)]
+struct PendingAction {
+    plugin: PluginId,
+    request: u64,
+    /// The timestamp of the barrier `Ping` sent right after the action: a
+    /// `Ping` reply with a timestamp at least this large proves Murmur
+    /// processed the action (it handles a connection's messages in order).
+    barrier: u64,
+    /// Sessions a `PermissionDenied` for it may name (empty: any).
+    sessions: Vec<u32>,
+    query: bool,
+    deadline: Instant,
+}
+
+/// Outcome to post as `HostEvent::ServerActionResult`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ActionResult {
+    pub plugin: PluginId,
+    pub request: u64,
+    pub status: i32,
+    pub json: String,
+}
+
+impl ActionResult {
+    fn new(p: &PendingAction, status: i32, json: String) -> Self {
+        Self {
+            plugin: p.plugin,
+            request: p.request,
+            status,
+            json,
+        }
+    }
+
+    fn into_event(self, conn: ConnId) -> HostEvent {
+        HostEvent::ServerActionResult {
+            conn,
+            plugin: self.plugin,
+            request: self.request,
+            status: self.status,
+            json: Arc::from(self.json),
+        }
+    }
+}
+
+fn error_json(msg: &str) -> String {
+    serde_json::json!({ "error": msg }).to_string()
+}
+
+/// Correlates plugin server actions with Murmur's replies. Every pending
+/// action resolves exactly once (reply, denial, barrier, deadline or close).
+#[derive(Default)]
+pub(crate) struct PendingActions {
+    items: Vec<PendingAction>,
+}
+
+impl PendingActions {
+    fn push(&mut self, p: PendingAction) {
+        self.items.push(p);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// A `PermissionDenied` arrived: it belongs to the oldest in-flight
+    /// non-query action whose sessions include the named one (or any, when
+    /// the denial names no session). Denials matching nothing were caused by
+    /// the user's own commands.
+    pub fn on_denied(&mut self, denied: &proto::PermissionDenied) -> Option<ActionResult> {
+        let idx = self.items.iter().position(|p| {
+            !p.query
+                && match denied.session {
+                    Some(d) => p.sessions.is_empty() || p.sessions.contains(&d),
+                    None => true,
+                }
+        })?;
+        let p = self.items.remove(idx);
+        let reason = denied
+            .reason
+            .clone()
+            .unwrap_or_else(|| "permission denied".to_string());
+        Some(ActionResult::new(&p, SWIMBLE_DENIED, error_json(&reason)))
+    }
+
+    /// A `QueryUsers` reply: resolves the oldest pending query.
+    pub fn on_query_reply(&mut self, reply: &proto::QueryUsers) -> Option<ActionResult> {
+        let idx = self.items.iter().position(|p| p.query)?;
+        let p = self.items.remove(idx);
+        let users: Vec<_> = reply
+            .ids
+            .iter()
+            .zip(reply.names.iter())
+            .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+            .collect();
+        Some(ActionResult::new(
+            &p,
+            SWIMBLE_OK,
+            serde_json::json!({ "users": users }).to_string(),
+        ))
+    }
+
+    /// A `Ping` reply with `timestamp`: every action sent before that ping
+    /// was processed. Fire-and-forget actions without a denial succeeded; a
+    /// query without a reply failed.
+    pub fn on_ping(&mut self, timestamp: u64) -> Vec<ActionResult> {
+        let mut out = Vec::new();
+        self.items.retain(|p| {
+            if timestamp < p.barrier {
+                return true;
+            }
+            out.push(if p.query {
+                ActionResult::new(p, SWIMBLE_DENIED, error_json("no reply from server"))
+            } else {
+                ActionResult::new(p, SWIMBLE_OK, "{}".into())
+            });
+            false
+        });
+        out
+    }
+
+    /// Resolve actions whose deadline passed (no barrier reply came back).
+    pub fn expire(&mut self, now: Instant) -> Vec<ActionResult> {
+        let mut out = Vec::new();
+        self.items.retain(|p| {
+            if now < p.deadline {
+                return true;
+            }
+            out.push(if p.query {
+                ActionResult::new(
+                    p,
+                    crate::plugin_host::ext::abi::SWIMBLE_TIMEOUT,
+                    error_json("timed out"),
+                )
+            } else {
+                ActionResult::new(p, SWIMBLE_OK, "{}".into())
+            });
+            false
+        });
+        out
+    }
+
+    /// The connection closed: everything pending failed.
+    pub fn close(&mut self) -> Vec<ActionResult> {
+        self.items
+            .drain(..)
+            .map(|p| {
+                ActionResult::new(
+                    &p,
+                    HostError::ConnectionNotFound.to_swimble(),
+                    error_json("disconnected"),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The plugin host's handle on one `MumbleClient::connect` (implements
+/// [`HostConnection`]). Created per connect, registered with the global
+/// [`ConnectionRegistry`](crate::plugin_host::connections::ConnectionRegistry)
+/// once authentication was sent, retired on teardown.
+pub(crate) struct ClientHostConn {
+    id: std::sync::OnceLock<ConnId>,
+    generation: Arc<AtomicU64>,
+    mine: u64,
+    closed: AtomicBool,
+    state: Arc<RwLock<ClientState>>,
+    cmd_tx: mpsc::Sender<OutgoingCommand>,
+    tokens: Arc<RwLock<Vec<String>>>,
+    snapshot: arc_swap::ArcSwap<ConnSnapshot>,
+    title: Arc<RwLock<String>>,
+    host: String,
+    port: u16,
+    clock: Instant,
+    actions: parking_lot::Mutex<PendingActions>,
+    /// Serializes snapshot production (`refresh` / `patch_talking`) so an
+    /// older rebuild never overwrites a newer one.
+    snapshot_lock: parking_lot::Mutex<()>,
+}
+
+fn read_lock<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_lock<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+impl ClientHostConn {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        generation: Arc<AtomicU64>,
+        mine: u64,
+        state: Arc<RwLock<ClientState>>,
+        cmd_tx: mpsc::Sender<OutgoingCommand>,
+        tokens: Arc<RwLock<Vec<String>>>,
+        title: Arc<RwLock<String>>,
+        host: String,
+        port: u16,
+        clock: Instant,
+    ) -> Arc<Self> {
+        let hc = Arc::new(Self {
+            id: std::sync::OnceLock::new(),
+            generation,
+            mine,
+            closed: AtomicBool::new(false),
+            state,
+            cmd_tx,
+            tokens,
+            snapshot: arc_swap::ArcSwap::from_pointee(ConnSnapshot::default()),
+            title,
+            host,
+            port,
+            clock,
+            actions: parking_lot::Mutex::new(PendingActions::default()),
+            snapshot_lock: parking_lot::Mutex::new(()),
+        });
+        hc.refresh();
+        hc
+    }
+
+    /// The registry id, once registered.
+    pub(crate) fn id(&self) -> Option<ConnId> {
+        self.id.get().copied()
+    }
+
+    /// Register with the global registry (once). Returns the id.
+    pub(crate) fn register(self: &Arc<Self>) -> ConnId {
+        *self.id.get_or_init(|| {
+            let dyn_conn: Arc<dyn HostConnection> = Arc::clone(self) as Arc<dyn HostConnection>;
+            crate::plugin_host::manager()
+                .connections
+                .register(&dyn_conn, self.mine)
+        })
+    }
+
+    fn live(&self) -> Result<(), HostError> {
+        if self.closed.load(Ordering::Acquire)
+            || self.generation.load(Ordering::SeqCst) != self.mine
+        {
+            return Err(HostError::ConnectionNotFound);
+        }
+        Ok(())
+    }
+
+    /// Rebuild the snapshot from the client state (no-op once closed or
+    /// replaced, so a newer connection's state never leaks into this one).
+    pub(crate) fn refresh(&self) {
+        self.rebuild_snapshot(false);
+    }
+
+    /// Like [`refresh`](Self::refresh), but skipped before `ServerSync`:
+    /// plugins see an unsynced connection as code 11 anyway, and rebuilding
+    /// per initial-state packet would make the sync O(n^2). `ServerSync`
+    /// does a full refresh.
+    pub(crate) fn refresh_if_synced(&self) {
+        self.rebuild_snapshot(true);
+    }
+
+    fn rebuild_snapshot(&self, only_if_synced: bool) {
+        if self.live().is_err() {
+            return;
+        }
+        // Held across the state read and the store (lock order:
+        // snapshot_lock, then state).
+        let _serial = self.snapshot_lock.lock();
+        let mut snap = {
+            let st = read_lock(&self.state);
+            if only_if_synced && !st.is_synced {
+                return;
+            }
+            st.to_conn_snapshot()
+        };
+        snap.title = read_lock(&self.title).clone();
+        if snap.title.is_empty() {
+            snap.title = self.host.clone();
+        }
+        snap.host = self.host.clone();
+        snap.port = self.port;
+        self.snapshot.store(Arc::new(snap));
+    }
+
+    /// Patch one user's talking state without a full rebuild.
+    pub(crate) fn patch_talking(&self, session: u32, mumble_ts: i32) {
+        if self.live().is_err() {
+            return;
+        }
+        let _serial = self.snapshot_lock.lock();
+        self.snapshot.rcu(|cur| {
+            let mut next = ConnSnapshot::clone(cur);
+            if let Some(u) = next.users.iter_mut().find(|u| u.session == session) {
+                u.talking = mumble_ts;
+            }
+            next
+        });
+    }
+
+    /// Post a talking change (after refreshing the snapshot).
+    pub(crate) fn talking_changed(&self, session: u32, state: crate::TalkingState) {
+        let ts = crate::state::talking_to_mumble(state);
+        self.patch_talking(session, ts);
+        if let (Some(conn), Ok(())) = (self.id(), self.live()) {
+            post_host_event(HostEvent::UserTalkingStateChanged {
+                conn,
+                user: session,
+                state: ts,
+            });
+        }
+    }
+
+    /// Post events (if registered and live).
+    /// Refresh after an optimistic self mute/deaf write and post the
+    /// matching `UserStateChanged` (no lock held while posting).
+    pub(crate) fn self_flags_changed(&self, change: Option<(u32, Vec<UserField>)>) {
+        self.refresh();
+        if let (Some((user, fields)), Some(conn)) = (change, self.id()) {
+            if !fields.is_empty() {
+                self.post_all(vec![HostEvent::UserStateChanged { conn, user, fields }]);
+            }
+        }
+    }
+
+    pub(crate) fn post_all(&self, events: Vec<HostEvent>) {
+        if self.id().is_none() || self.live().is_err() {
+            return;
+        }
+        for ev in events {
+            post_host_event(ev);
+        }
+    }
+
+    fn enqueue(&self, type_id: u16, payload: Vec<u8>) -> Result<(), HostError> {
+        self.live()?;
+        match self
+            .cmd_tx
+            .try_send(OutgoingCommand::Proto(type_id, payload))
+        {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(HostError::Busy),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(HostError::ConnectionNotFound),
+        }
+    }
+
+    fn my_session(&self) -> Option<u32> {
+        read_lock(&self.state).my_session
+    }
+
+    fn post_results(&self, results: Vec<ActionResult>) {
+        let Some(conn) = self.id() else { return };
+        for r in results {
+            post_host_event(r.into_event(conn));
+        }
+    }
+
+    /// Reader hook: `PermissionDenied`.
+    pub(crate) fn on_permission_denied(&self, denied: &proto::PermissionDenied) {
+        let r = self.actions.lock().on_denied(denied);
+        self.post_results(r.into_iter().collect());
+    }
+
+    /// Reader hook: `QueryUsers` reply.
+    pub(crate) fn on_query_users(&self, reply: &proto::QueryUsers) {
+        let r = self.actions.lock().on_query_reply(reply);
+        self.post_results(r.into_iter().collect());
+    }
+
+    /// Reader hook: `Ping` reply.
+    pub(crate) fn on_ping(&self, timestamp: Option<u64>) {
+        let mut results = match timestamp {
+            Some(ts) => self.actions.lock().on_ping(ts),
+            None => Vec::new(),
+        };
+        results.extend(self.actions.lock().expire(Instant::now()));
+        self.post_results(results);
+    }
+
+    /// Periodic hook: resolve overdue actions.
+    pub(crate) fn sweep(&self) {
+        let results = self.actions.lock().expire(Instant::now());
+        self.post_results(results);
+    }
+
+    /// Mark closed and fail pending actions. Returns the id if this call
+    /// closed a registered connection (the caller then posts
+    /// `ServerDisconnected` and retires it).
+    fn close(&self) -> Option<ConnId> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let results = self.actions.lock().close();
+        self.post_results(results);
+        self.id()
+    }
+
+    /// Teardown: post `ServerDisconnected` and wait (bounded) until plugins
+    /// saw it, then retire the id. Safe to call more than once.
+    pub(crate) async fn teardown(&self) {
+        if let Some(conn) = self.close() {
+            let m = crate::plugin_host::manager();
+            let rx = m.post_and_flush(HostEvent::ServerDisconnected { conn });
+            let _ = tokio::time::timeout(DISCONNECT_FLUSH_TIMEOUT, rx).await;
+            m.connections.retire(conn);
+        }
+    }
+
+    /// Non-async fallback teardown (drop guard): post without waiting.
+    pub(crate) fn teardown_now(&self) {
+        if let Some(conn) = self.close() {
+            let m = crate::plugin_host::manager();
+            m.events.post(HostEvent::ServerDisconnected { conn });
+            m.connections.retire(conn);
+        }
+    }
+
+    /// Run a user-composed message through the outgoing chat filters and
+    /// send it. Returns the message as sent (`None` when a filter dropped
+    /// it), or the reason on failure.
+    pub(crate) async fn send_user_text(
+        &self,
+        mut msg: proto::TextMessage,
+    ) -> Result<Option<proto::TextMessage>, String> {
+        if let Some(conn) = self.id() {
+            let rx = crate::plugin_host::ext::services::chat::filter_outgoing(conn, &msg.message);
+            match await_filter(rx, CHAT_FILTER_TIMEOUT).await {
+                FilterOutcome::Pass => {}
+                FilterOutcome::Replace(html) => msg.message = html,
+                FilterOutcome::Drop => return Ok(None),
+            }
+        }
+        let event = self.id().map(|conn| HostEvent::TextMessage {
+            conn,
+            actor: self.my_session(),
+            channels: msg.channel_id.iter().map(|c| *c as i32).collect(),
+            trees: msg.tree_id.iter().map(|c| *c as i32).collect(),
+            users: msg.session.clone(),
+            html: Arc::from(msg.message.as_str()),
+            outgoing: true,
+        });
+        match self.cmd_tx.try_send(OutgoingCommand::Proto(
+            TYPE_TEXT_MESSAGE,
+            msg.encode_to_vec(),
+        )) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => return Err("the send queue is full".into()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err("the connection is closed".into())
+            }
+        }
+        self.post_all(event.into_iter().collect());
+        Ok(Some(msg))
+    }
+
+    /// The local echo of a message this client sent, as the UI receives
+    /// chat (sender = our own session).
+    pub(crate) fn sent_chat_message(&self, msg: &proto::TextMessage) -> ChatMessage {
+        let (sender_session, sender_name) = {
+            let state = read_lock(&self.state);
+            let me = state.my_session.unwrap_or(0);
+            let name = state.users.get(&me).map(|u| u.name.clone()).unwrap_or_else(|| "Me".to_string());
+            (me, name)
+        };
+        ChatMessage {
+            sender_session,
+            sender_name,
+            channel_id: msg.channel_id.first().copied(),
+            recipient_session: msg.session.first().copied(),
+            html_body: msg.message.clone(),
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        }
+    }
+}
+
+/// Drop guard held by a connection task: if the task ends without the
+/// regular teardown (abort, panic), plugins still get `ServerDisconnected`.
+pub(crate) struct HostConnGuard(pub Arc<ClientHostConn>);
+
+impl Drop for HostConnGuard {
+    fn drop(&mut self) {
+        self.0.teardown_now();
+    }
+}
+
+impl HostConnection for ClientHostConn {
+    fn snapshot(&self) -> Arc<ConnSnapshot> {
+        self.snapshot.load_full()
+    }
+
+    fn send_plugin_data(
+        &self,
+        receivers: &[u32],
+        data: &[u8],
+        data_id: &str,
+    ) -> Result<(), HostError> {
+        self.live()?;
+        let me = self.my_session().ok_or(HostError::NotSynchronized)?;
+        let msg = proto::PluginDataTransmission {
+            sender_session: Some(me),
+            receiver_sessions: receivers.to_vec(),
+            data: Some(data.to_vec()),
+            data_id: Some(data_id.to_string()),
+        };
+        self.enqueue(TYPE_PLUGIN_DATA, msg.encode_to_vec())
+    }
+
+    fn send_text_message(&self, target: &TextTarget, html: &str) -> Result<(), HostError> {
+        let to_u32 = |v: &[i32]| -> Result<Vec<u32>, HostError> {
+            v.iter().map(|c| channel_u32(*c)).collect()
+        };
+        if target.channels.is_empty() && target.trees.is_empty() && target.users.is_empty() {
+            return Err(HostError::InvalidArgument("no recipients".into()));
+        }
+        let msg = proto::TextMessage {
+            actor: None,
+            session: target.users.clone(),
+            channel_id: to_u32(&target.channels)?,
+            tree_id: to_u32(&target.trees)?,
+            message: html.to_string(),
+        };
+        self.enqueue(TYPE_TEXT_MESSAGE, msg.encode_to_vec())
+    }
+
+    fn request_user_move(
+        &self,
+        session: u32,
+        channel: i32,
+        password: Option<&str>,
+    ) -> Result<(), HostError> {
+        let msg = proto::UserState {
+            session: Some(session),
+            channel_id: Some(channel_u32(channel)?),
+            temporary_access_tokens: password.map(|p| vec![p.to_string()]).unwrap_or_default(),
+            ..Default::default()
+        };
+        self.enqueue(TYPE_USER_STATE, msg.encode_to_vec())
+    }
+
+    fn set_self_mute(&self, muted: bool) -> Result<(), HostError> {
+        let msg = proto::UserState {
+            self_mute: Some(muted),
+            ..Default::default()
+        };
+        self.enqueue(TYPE_USER_STATE, msg.encode_to_vec())?;
+        let change = apply_self_flags(&self.state, Some(muted), None);
+        self.self_flags_changed(change);
+        Ok(())
+    }
+
+    fn set_self_deaf(&self, deafened: bool) -> Result<(), HostError> {
+        let msg = proto::UserState {
+            self_deaf: Some(deafened),
+            self_mute: deafened.then_some(true),
+            ..Default::default()
+        };
+        self.enqueue(TYPE_USER_STATE, msg.encode_to_vec())?;
+        let change = apply_self_flags(&self.state, deafened.then_some(true), Some(deafened));
+        self.self_flags_changed(change);
+        Ok(())
+    }
+
+    fn set_comment(&self, html: String) -> Result<(), HostError> {
+        self.live()?;
+        let me = self.my_session().ok_or(HostError::NotSynchronized)?;
+        let msg = proto::UserState {
+            session: Some(me),
+            comment: Some(html),
+            ..Default::default()
+        };
+        self.enqueue(TYPE_USER_STATE, msg.encode_to_vec())
+    }
+
+    fn perform_server_action(
+        &self,
+        plugin: PluginId,
+        request: u64,
+        action: ServerAction,
+    ) -> Result<(), HostError> {
+        self.live()?;
+        let me = self.my_session();
+        let messages = server_action_messages(&action, me)?;
+        let query = matches!(action, ServerAction::QueryUsers { .. });
+        let mut pending = self.actions.lock();
+        for (type_id, payload) in messages {
+            self.enqueue(type_id, payload)?;
+        }
+        // Barrier: read the clock after the action is queued, so any ping
+        // carrying a timestamp >= barrier was queued after it.
+        let barrier = self.clock.elapsed().as_micros() as u64;
+        let ping = proto::Ping {
+            timestamp: Some(barrier),
+            ..Default::default()
+        };
+        // If the barrier cannot be queued, the heartbeat ping or the deadline
+        // resolves the action instead.
+        let _ = self.enqueue(TYPE_PING, ping.encode_to_vec());
+        pending.push(PendingAction {
+            plugin,
+            request,
+            barrier,
+            sessions: action_sessions(&action, me),
+            query,
+            deadline: Instant::now() + SERVER_ACTION_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    fn set_tokens(&self, tokens: Vec<String>) -> Result<(), HostError> {
+        self.live()?;
+        *write_lock(&self.tokens) = tokens.clone();
+        let auth = proto::Authenticate {
+            tokens,
+            ..Default::default()
+        };
+        self.enqueue(TYPE_AUTHENTICATE, auth.encode_to_vec())
+    }
+
+    fn set_plugin_context(&self, context: Vec<u8>, identity: String) -> Result<(), HostError> {
+        let msg = proto::UserState {
+            plugin_context: Some(context),
+            plugin_identity: Some(identity),
+            ..Default::default()
+        };
+        self.enqueue(TYPE_USER_STATE, msg.encode_to_vec())
+    }
+}
+
+#[cfg(test)]
+mod plugin_host_tests {
+    use super::*;
+    use crate::plugin_host::connections::BlobState;
+    use crate::plugin_host::ext::abi::{SWIMBLE_NOT_FOUND, SWIMBLE_TIMEOUT};
+    use crate::plugin_host::testing;
+    use crate::TalkingState;
+
+    fn user(session: u32, channel: u32) -> UserInfo {
+        UserInfo {
+            session_id: session,
+            channel_id: channel,
+            name: format!("u{session}"),
+            is_muted: false,
+            is_suppressed: false,
+            is_deafened: false,
+            is_self_muted: false,
+            is_self_deafened: false,
+            is_priority_speaker: false,
+            is_recording: false,
+            comment: None,
+            user_id: None,
+            is_talking: false,
+            talking_state: TalkingState::Passive,
+            cert_hash: None,
+            texture: None,
+            listening_channels: vec![],
+        }
+    }
+
+    fn channel(id: u32) -> ChannelInfo {
+        ChannelInfo {
+            id,
+            parent_id: (id != 0).then_some(0),
+            name: format!("c{id}"),
+            description: String::new(),
+            position: 0,
+            is_temporary: false,
+            is_enter_restricted: false,
+            can_enter: true,
+            permissions: None,
+            links: vec![],
+            max_users: 0,
+        }
+    }
+
+    const C: ConnId = ConnId(7);
+
+    // -- plugin data --------------------------------------------------------
+
+    fn pdt(
+        sender: Option<u32>,
+        data: Option<&[u8]>,
+        id: Option<&str>,
+    ) -> proto::PluginDataTransmission {
+        proto::PluginDataTransmission {
+            sender_session: sender,
+            receiver_sessions: vec![1],
+            data: data.map(<[u8]>::to_vec),
+            data_id: id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn plugin_data_requires_sender_data_and_id() {
+        let known = |s: u32| s == 3;
+        assert_eq!(
+            plugin_data_event(C, pdt(Some(3), Some(b"ab"), Some("x")), known),
+            Some(HostEvent::ReceiveData {
+                conn: C,
+                sender: 3,
+                data: Arc::from(&b"ab"[..]),
+                data_id: Arc::from("x"),
+            })
+        );
+        assert!(plugin_data_event(C, pdt(None, Some(b"ab"), Some("x")), known).is_none());
+        assert!(plugin_data_event(C, pdt(Some(3), None, Some("x")), known).is_none());
+        assert!(plugin_data_event(C, pdt(Some(3), Some(b"ab"), None), known).is_none());
+        // Unknown sender (Mumble looks it up and drops the message).
+        assert!(plugin_data_event(C, pdt(Some(4), Some(b"ab"), Some("x")), known).is_none());
+        // Empty data/id are present fields and pass.
+        assert!(plugin_data_event(C, pdt(Some(3), Some(b""), Some("")), known).is_some());
+    }
+
+    // -- event derivation -----------------------------------------------------
+
+    #[test]
+    fn new_user_is_added_then_enters_from_nowhere() {
+        let u = user(5, 2);
+        let ev = user_state_events(C, None, (&u, &UserBlobs::default()));
+        assert_eq!(
+            ev,
+            vec![
+                HostEvent::UserAdded { conn: C, user: 5 },
+                HostEvent::ChannelEntered {
+                    conn: C,
+                    user: 5,
+                    prev: None,
+                    new: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn moved_user_exits_then_enters() {
+        let b = UserBlobs::default();
+        let old = user(5, 2);
+        let new = user(5, 3);
+        let ev = user_state_events(C, Some((&old, &b)), (&new, &b));
+        assert_eq!(
+            ev,
+            vec![
+                HostEvent::ChannelExited {
+                    conn: C,
+                    user: 5,
+                    channel: 2
+                },
+                HostEvent::ChannelEntered {
+                    conn: C,
+                    user: 5,
+                    prev: Some(2),
+                    new: 3
+                },
+                HostEvent::UserStateChanged {
+                    conn: C,
+                    user: 5,
+                    fields: vec![UserField::Channel]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn user_field_changes_are_reported() {
+        let b = UserBlobs::default();
+        let old = user(5, 2);
+        assert!(user_state_events(C, Some((&old, &b)), (&old, &b)).is_empty());
+        let mut new = old.clone();
+        new.is_muted = true;
+        new.is_self_deafened = true;
+        new.name = "renamed".into();
+        new.listening_channels = vec![4];
+        new.comment = Some("hi".into());
+        let ev = user_state_events(C, Some((&old, &b)), (&new, &b));
+        let HostEvent::UserStateChanged { fields, .. } = &ev[0] else {
+            panic!("{ev:?}")
+        };
+        for f in [
+            UserField::Name,
+            UserField::Mute,
+            UserField::SelfDeaf,
+            UserField::ListeningChannels,
+            UserField::Comment,
+        ] {
+            assert!(fields.contains(&f), "{f:?} missing in {fields:?}");
+        }
+        assert!(!fields.contains(&UserField::Deaf));
+        // A newly announced comment hash / avatar hash is a change too.
+        let nb = UserBlobs {
+            comment_hash: Some("aa".into()),
+            texture_hash: Some("bb".into()),
+            ..Default::default()
+        };
+        let ev = user_state_events(C, Some((&old, &b)), (&old, &nb));
+        assert_eq!(
+            ev,
+            vec![HostEvent::UserStateChanged {
+                conn: C,
+                user: 5,
+                fields: vec![UserField::Comment, UserField::Texture]
+            }]
+        );
+    }
+
+    #[test]
+    fn channel_events() {
+        let b = ChannelBlobs::default();
+        let c = channel(4);
+        assert_eq!(
+            channel_state_events(C, None, (&c, &b)),
+            vec![HostEvent::ChannelAdded {
+                conn: C,
+                channel: 4
+            }]
+        );
+        assert!(channel_state_events(C, Some((&c, &b)), (&c, &b)).is_empty());
+        let mut renamed = c.clone();
+        renamed.name = "new".into();
+        renamed.links = vec![1];
+        assert_eq!(
+            channel_state_events(C, Some((&c, &b)), (&renamed, &b)),
+            vec![
+                HostEvent::ChannelRenamed {
+                    conn: C,
+                    channel: 4
+                },
+                HostEvent::ChannelStateChanged {
+                    conn: C,
+                    channel: 4,
+                    fields: vec![ChannelField::Name, ChannelField::Links]
+                },
+            ]
+        );
+        // Description blob fetched (hash known before, content now).
+        let before = ChannelBlobs {
+            description_hash: Some("ab".into()),
+            description_fetched: false,
+        };
+        let after = ChannelBlobs {
+            description_hash: Some("ab".into()),
+            description_fetched: true,
+        };
+        let mut described = c.clone();
+        described.description = "long text".into();
+        assert_eq!(
+            channel_state_events(C, Some((&c, &before)), (&described, &after)),
+            vec![HostEvent::ChannelStateChanged {
+                conn: C,
+                channel: 4,
+                fields: vec![ChannelField::Description]
+            }]
+        );
+    }
+
+    // -- server actions -------------------------------------------------------
+
+    fn one(action: ServerAction, me: Option<u32>) -> (u16, Vec<u8>) {
+        let mut v = server_action_messages(&action, me).unwrap();
+        assert_eq!(v.len(), 1);
+        v.remove(0)
+    }
+
+    fn us(payload: &[u8]) -> proto::UserState {
+        proto::UserState::decode(payload).unwrap()
+    }
+
+    #[test]
+    fn server_action_message_mapping() {
+        let (t, p) = one(
+            ServerAction::Move {
+                session: 4,
+                channel: 9,
+            },
+            Some(1),
+        );
+        assert_eq!(t, TYPE_USER_STATE);
+        let m = us(&p);
+        assert_eq!((m.session, m.channel_id), (Some(4), Some(9)));
+
+        let (_, p) = one(
+            ServerAction::Mute {
+                session: 4,
+                muted: true,
+            },
+            None,
+        );
+        assert_eq!((us(&p).session, us(&p).mute), (Some(4), Some(true)));
+        let (_, p) = one(
+            ServerAction::Deafen {
+                session: 4,
+                deafened: false,
+            },
+            None,
+        );
+        assert_eq!(us(&p).deaf, Some(false));
+        let (_, p) = one(
+            ServerAction::PrioritySpeaker {
+                session: 4,
+                enabled: true,
+            },
+            None,
+        );
+        assert_eq!(us(&p).priority_speaker, Some(true));
+
+        let (t, p) = one(
+            ServerAction::Kick {
+                session: 4,
+                reason: "r".into(),
+            },
+            Some(1),
+        );
+        assert_eq!(t, TYPE_USER_REMOVE);
+        let m = proto::UserRemove::decode(&p[..]).unwrap();
+        assert_eq!(
+            (m.session, m.actor, m.ban, m.reason.as_deref()),
+            (4, Some(1), Some(false), Some("r"))
+        );
+        let (_, p) = one(
+            ServerAction::Ban {
+                session: 4,
+                reason: String::new(),
+            },
+            Some(1),
+        );
+        let m = proto::UserRemove::decode(&p[..]).unwrap();
+        assert_eq!((m.ban, m.reason), (Some(true), None));
+
+        let (_, p) = one(
+            ServerAction::Join {
+                channel: 3,
+                password: Some("pw".into()),
+            },
+            Some(1),
+        );
+        let m = us(&p);
+        assert_eq!((m.session, m.channel_id), (Some(1), Some(3)));
+        assert_eq!(m.temporary_access_tokens, vec!["pw".to_string()]);
+        let (_, p) = one(
+            ServerAction::Join {
+                channel: 3,
+                password: None,
+            },
+            Some(1),
+        );
+        assert!(us(&p).temporary_access_tokens.is_empty());
+
+        let (_, p) = one(
+            ServerAction::Listen {
+                channels: vec![2, 3],
+            },
+            Some(1),
+        );
+        assert_eq!(us(&p).listening_channel_add, vec![2, 3]);
+        let (_, p) = one(ServerAction::Unlisten { channels: vec![2] }, Some(1));
+        assert_eq!(us(&p).listening_channel_remove, vec![2]);
+
+        let (_, p) = one(ServerAction::SetComment { html: "c".into() }, Some(1));
+        assert_eq!(us(&p).comment.as_deref(), Some("c"));
+        let (_, p) = one(ServerAction::SetAvatar { png: vec![] }, Some(1));
+        assert_eq!(us(&p).texture, Some(vec![]));
+
+        let (t, p) = one(
+            ServerAction::SetWhisperTarget {
+                target_id: 30,
+                targets: vec![
+                    WhisperTargetSpec::Users(vec![4, 5]),
+                    WhisperTargetSpec::Channel {
+                        id: 2,
+                        links: true,
+                        children: false,
+                        group: Some("admin".into()),
+                    },
+                ],
+            },
+            Some(1),
+        );
+        assert_eq!(t, TYPE_VOICE_TARGET);
+        let vt = proto::VoiceTarget::decode(&p[..]).unwrap();
+        assert_eq!(vt.id, Some(30));
+        assert_eq!(vt.targets[0].session, vec![4, 5]);
+        assert_eq!(vt.targets[1].channel_id, Some(2));
+        assert_eq!(vt.targets[1].links, Some(true));
+        assert_eq!(vt.targets[1].group.as_deref(), Some("admin"));
+
+        let (t, p) = one(
+            ServerAction::QueryUsers {
+                ids: vec![1],
+                names: vec!["a".into()],
+            },
+            None,
+        );
+        assert_eq!(t, TYPE_QUERY_USERS);
+        let q = proto::QueryUsers::decode(&p[..]).unwrap();
+        assert_eq!((q.ids, q.names), (vec![1], vec!["a".to_string()]));
+    }
+
+    #[test]
+    fn server_action_errors() {
+        let err = |a: ServerAction, me| server_action_messages(&a, me).unwrap_err();
+        assert_eq!(
+            err(
+                ServerAction::Move {
+                    session: 1,
+                    channel: -1
+                },
+                Some(1)
+            ),
+            HostError::ChannelNotFound
+        );
+        assert_eq!(
+            err(
+                ServerAction::Join {
+                    channel: 1,
+                    password: None
+                },
+                None
+            ),
+            HostError::NotSynchronized
+        );
+        assert_eq!(
+            err(
+                ServerAction::SetComment {
+                    html: String::new()
+                },
+                None
+            ),
+            HostError::NotSynchronized
+        );
+        assert!(matches!(
+            err(
+                ServerAction::SetWhisperTarget {
+                    target_id: 0,
+                    targets: vec![]
+                },
+                Some(1)
+            ),
+            HostError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            err(
+                ServerAction::SetWhisperTarget {
+                    target_id: 31,
+                    targets: vec![]
+                },
+                Some(1)
+            ),
+            HostError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            err(
+                ServerAction::QueryUsers {
+                    ids: vec![],
+                    names: vec![]
+                },
+                None
+            ),
+            HostError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            err(ServerAction::Listen { channels: vec![] }, Some(1)),
+            HostError::InvalidArgument(_)
+        ));
+        assert_eq!(
+            err(
+                ServerAction::Listen {
+                    channels: vec![1, -2]
+                },
+                Some(1)
+            ),
+            HostError::ChannelNotFound
+        );
+    }
+
+    fn pending(request: u64, barrier: u64, sessions: Vec<u32>, query: bool) -> PendingAction {
+        PendingAction {
+            plugin: PluginId(1),
+            request,
+            barrier,
+            sessions,
+            query,
+            deadline: Instant::now() + SERVER_ACTION_TIMEOUT,
+        }
+    }
+
+    fn denied(session: Option<u32>) -> proto::PermissionDenied {
+        proto::PermissionDenied {
+            session,
+            reason: Some("nope".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pending_actions_denial_matching() {
+        let mut p = PendingActions::default();
+        p.push(pending(1, 10, vec![1, 4], false));
+        p.push(pending(2, 20, vec![1, 5], false));
+        p.push(pending(3, 30, vec![1], true));
+        // A denial naming the second action's target goes to it, not the first.
+        let r = p.on_denied(&denied(Some(5))).unwrap();
+        assert_eq!((r.request, r.status), (2, SWIMBLE_DENIED));
+        assert!(r.json.contains("nope"));
+        // Naming nobody we know: the user's own command.
+        assert!(p.on_denied(&denied(Some(99))).is_none());
+        // No session: oldest non-query.
+        assert_eq!(p.on_denied(&denied(None)).unwrap().request, 1);
+        // Queries are never denied this way.
+        assert!(p.on_denied(&denied(None)).is_none());
+        assert_eq!(p.len(), 1);
+    }
+
+    #[test]
+    fn pending_actions_barrier_query_expire_close() {
+        let mut p = PendingActions::default();
+        p.push(pending(1, 10, vec![1], false));
+        p.push(pending(2, 20, vec![1], true));
+        p.push(pending(3, 30, vec![1], false));
+        // An older ping resolves nothing.
+        assert!(p.on_ping(9).is_empty());
+        let r = p.on_ping(10);
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            (r[0].request, r[0].status, r[0].json.as_str()),
+            (1, SWIMBLE_OK, "{}")
+        );
+        // Query reply resolves the oldest query with the user list.
+        let r = p
+            .on_query_reply(&proto::QueryUsers {
+                ids: vec![7, 8],
+                names: vec!["a".into(), "b\"q".into()],
+            })
+            .unwrap();
+        assert_eq!((r.request, r.status), (2, SWIMBLE_OK));
+        let v: serde_json::Value = serde_json::from_str(&r.json).unwrap();
+        assert_eq!(v["users"][0]["id"], 7);
+        assert_eq!(v["users"][1]["name"], "b\"q");
+        assert!(p.on_query_reply(&proto::QueryUsers::default()).is_none());
+        // A query whose barrier passes without a reply fails.
+        p.push(pending(4, 40, vec![], true));
+        let r = p.on_ping(50);
+        let mut got: Vec<_> = r.iter().map(|r| (r.request, r.status)).collect();
+        got.sort();
+        assert_eq!(got, vec![(3, SWIMBLE_OK), (4, SWIMBLE_DENIED)]);
+        // Deadlines.
+        p.push(pending(5, 100, vec![], false));
+        p.push(pending(6, 100, vec![], true));
+        assert!(p.expire(Instant::now()).is_empty());
+        let later = Instant::now() + SERVER_ACTION_TIMEOUT + Duration::from_secs(1);
+        let mut got: Vec<_> = p
+            .expire(later)
+            .iter()
+            .map(|r| (r.request, r.status))
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![(5, SWIMBLE_OK), (6, SWIMBLE_TIMEOUT)]);
+        // Close fails everything once.
+        p.push(pending(7, 100, vec![], false));
+        let r = p.close();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].request, r[0].status), (7, SWIMBLE_NOT_FOUND));
+        assert!(p.close().is_empty());
+    }
+
+    // -- ClientHostConn -----------------------------------------------------
+
+    struct Rig {
+        hc: Arc<ClientHostConn>,
+        rx: mpsc::Receiver<OutgoingCommand>,
+        state: Arc<RwLock<ClientState>>,
+        generation: Arc<AtomicU64>,
+        tokens: Arc<RwLock<Vec<String>>>,
+        title: Arc<RwLock<String>>,
+    }
+
+    fn rig(capacity: usize) -> Rig {
+        let (tx, rx) = mpsc::channel(capacity);
+        let state = Arc::new(RwLock::new(ClientState::new()));
+        let generation = Arc::new(AtomicU64::new(1));
+        let tokens = Arc::new(RwLock::new(vec![]));
+        let title = Arc::new(RwLock::new(String::new()));
+        let hc = ClientHostConn::new(
+            Arc::clone(&generation),
+            1,
+            Arc::clone(&state),
+            tx,
+            Arc::clone(&tokens),
+            Arc::clone(&title),
+            "example.org".into(),
+            1234,
+            Instant::now(),
+        );
+        Rig {
+            hc,
+            rx,
+            state,
+            generation,
+            tokens,
+            title,
+        }
+    }
+
+    fn sync(r: &Rig, me: u32) {
+        {
+            let mut st = r.state.write().unwrap();
+            st.my_session = Some(me);
+            st.is_synced = true;
+            st.update_channel(proto::ChannelState {
+                channel_id: Some(0),
+                name: Some("Root".into()),
+                ..Default::default()
+            });
+            st.update_user(proto::UserState {
+                session: Some(me),
+                name: Some("me".into()),
+                channel_id: Some(0),
+                ..Default::default()
+            });
+        }
+        r.hc.refresh();
+    }
+
+    fn next(r: &mut Rig) -> (u16, Vec<u8>) {
+        match r.rx.try_recv() {
+            Ok(OutgoingCommand::Proto(t, p)) => (t, p),
+            other => panic!("expected a Proto command, got {:?}", other.is_ok()),
+        }
+    }
+
+    #[test]
+    fn snapshot_reflects_state_and_title() {
+        let r = rig(8);
+        let s = r.hc.snapshot();
+        assert!(!s.synchronized);
+        assert_eq!(
+            (s.title.as_str(), s.host.as_str(), s.port),
+            ("example.org", "example.org", 1234)
+        );
+        r.state.write().unwrap().server_cert_sha1_hex = Some("ab".into());
+        r.state.write().unwrap().server_version_num = Some((1, 5, 735));
+        sync(&r, 3);
+        *r.title.write().unwrap() = "My Server".into();
+        r.hc.refresh();
+        let s = r.hc.snapshot();
+        assert!(s.synchronized);
+        assert_eq!(s.local_session, Some(3));
+        assert_eq!(s.title, "My Server");
+        assert_eq!(s.server_cert_sha1_hex.as_deref(), Some("ab"));
+        assert!(s.server_at_least(1, 4));
+        assert_eq!(s.user(3).unwrap().name, "me");
+        assert_eq!(s.channel(0).unwrap().parent, None);
+        // Talking patch without a rebuild.
+        r.hc.patch_talking(3, 2);
+        assert_eq!(r.hc.snapshot().user(3).unwrap().talking, 2);
+        // A replaced connection never picks up the new connection's state.
+        r.generation.store(2, Ordering::SeqCst);
+        r.state.write().unwrap().reset();
+        r.hc.refresh();
+        assert!(r.hc.snapshot().synchronized);
+    }
+
+    #[test]
+    fn send_plugin_data_encodes_type_26() {
+        let mut r = rig(8);
+        assert_eq!(
+            r.hc.send_plugin_data(&[4], b"x", "id"),
+            Err(HostError::NotSynchronized)
+        );
+        sync(&r, 3);
+        r.hc.send_plugin_data(&[4, 5], b"data", "swimble.id")
+            .unwrap();
+        let (t, p) = next(&mut r);
+        assert_eq!(t, TYPE_PLUGIN_DATA);
+        let m = proto::PluginDataTransmission::decode(&p[..]).unwrap();
+        assert_eq!(m.sender_session, Some(3));
+        assert_eq!(m.receiver_sessions, vec![4, 5]);
+        assert_eq!(m.data.as_deref(), Some(&b"data"[..]));
+        assert_eq!(m.data_id.as_deref(), Some("swimble.id"));
+    }
+
+    #[test]
+    fn host_connection_errors() {
+        let r = rig(1);
+        sync(&r, 3);
+        r.hc.set_self_mute(true).unwrap();
+        // Queue full.
+        assert_eq!(r.hc.set_self_mute(false), Err(HostError::Busy));
+        // Invalid targets.
+        assert_eq!(
+            r.hc.request_user_move(3, -1, None),
+            Err(HostError::ChannelNotFound)
+        );
+        assert!(matches!(
+            r.hc.send_text_message(&TextTarget::default(), "x"),
+            Err(HostError::InvalidArgument(_))
+        ));
+        // Replaced connection.
+        r.generation.store(9, Ordering::SeqCst);
+        assert_eq!(
+            r.hc.send_plugin_data(&[1], b"", "x"),
+            Err(HostError::ConnectionNotFound)
+        );
+        assert_eq!(
+            r.hc.set_comment("c".into()),
+            Err(HostError::ConnectionNotFound)
+        );
+        // Closed channel.
+        let r2 = rig(4);
+        sync(&r2, 3);
+        drop(r2.rx);
+        assert_eq!(
+            r2.hc.set_plugin_context(vec![1], "id".into()),
+            Err(HostError::ConnectionNotFound)
+        );
+    }
+
+    #[test]
+    fn host_connection_messages() {
+        let mut r = rig(16);
+        sync(&r, 3);
+        r.hc.send_text_message(
+            &TextTarget {
+                channels: vec![1],
+                trees: vec![2],
+                users: vec![5],
+            },
+            "<b>hi</b>",
+        )
+        .unwrap();
+        let (t, p) = next(&mut r);
+        assert_eq!(t, TYPE_TEXT_MESSAGE);
+        let m = proto::TextMessage::decode(&p[..]).unwrap();
+        assert_eq!(
+            (m.channel_id, m.tree_id, m.session),
+            (vec![1], vec![2], vec![5])
+        );
+        assert_eq!(m.message, "<b>hi</b>");
+
+        r.hc.request_user_move(4, 2, Some("secret")).unwrap();
+        let m = us(&next(&mut r).1);
+        assert_eq!((m.session, m.channel_id), (Some(4), Some(2)));
+        assert_eq!(m.temporary_access_tokens, vec!["secret".to_string()]);
+
+        r.hc.set_self_deaf(true).unwrap();
+        let m = us(&next(&mut r).1);
+        assert_eq!((m.self_deaf, m.self_mute), (Some(true), Some(true)));
+        let snap = r.hc.snapshot();
+        let me = snap.user(3).unwrap();
+        assert!(me.self_deaf && me.self_mute);
+
+        r.hc.set_comment("note".into()).unwrap();
+        let m = us(&next(&mut r).1);
+        assert_eq!((m.session, m.comment.as_deref()), (Some(3), Some("note")));
+
+        r.hc.set_tokens(vec!["a".into()]).unwrap();
+        let (t, p) = next(&mut r);
+        assert_eq!(t, TYPE_AUTHENTICATE);
+        assert_eq!(
+            proto::Authenticate::decode(&p[..]).unwrap().tokens,
+            vec!["a".to_string()]
+        );
+        assert_eq!(*r.tokens.read().unwrap(), vec!["a".to_string()]);
+
+        r.hc.set_plugin_context(b"ctx".to_vec(), "ident".into())
+            .unwrap();
+        let m = us(&next(&mut r).1);
+        assert_eq!(m.plugin_context.as_deref(), Some(&b"ctx"[..]));
+        assert_eq!(m.plugin_identity.as_deref(), Some("ident"));
+    }
+
+    #[test]
+    fn server_action_sends_action_then_barrier_ping() {
+        let mut r = rig(16);
+        sync(&r, 3);
+        r.hc.perform_server_action(
+            PluginId(2),
+            11,
+            ServerAction::Mute {
+                session: 4,
+                muted: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(next(&mut r).0, TYPE_USER_STATE);
+        let (t, p) = next(&mut r);
+        assert_eq!(t, TYPE_PING);
+        let barrier = proto::Ping::decode(&p[..]).unwrap().timestamp.unwrap();
+        assert_eq!(r.hc.actions.lock().len(), 1);
+        // The reply to that ping resolves it.
+        let results = r.hc.actions.lock().on_ping(barrier);
+        assert_eq!(results.len(), 1);
+        assert_eq!((results[0].plugin, results[0].request), (PluginId(2), 11));
+        // Invalid actions are rejected without anything pending or sent.
+        assert!(r
+            .hc
+            .perform_server_action(
+                PluginId(2),
+                12,
+                ServerAction::Move {
+                    session: 1,
+                    channel: -5
+                }
+            )
+            .is_err());
+        assert!(r.rx.try_recv().is_err());
+        assert_eq!(r.hc.actions.lock().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn await_filter_bounds_and_defaults() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(FilterOutcome::Replace("x".into())).unwrap();
+        assert_eq!(
+            await_filter(rx, CHAT_FILTER_TIMEOUT).await,
+            FilterOutcome::Replace("x".into())
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<FilterOutcome>();
+        drop(tx);
+        assert_eq!(
+            await_filter(rx, CHAT_FILTER_TIMEOUT).await,
+            FilterOutcome::Pass
+        );
+        let (_tx, rx) = tokio::sync::oneshot::channel::<FilterOutcome>();
+        let t = Instant::now();
+        assert_eq!(
+            await_filter(rx, Duration::from_millis(30)).await,
+            FilterOutcome::Pass
+        );
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn user_text_passes_filter_and_is_sent() {
+        let mut r = rig(4);
+        sync(&r, 3);
+        let msg = proto::TextMessage {
+            channel_id: vec![0],
+            message: "hello".into(),
+            ..Default::default()
+        };
+        let sent = r.hc.send_user_text(msg).await.unwrap().expect("not dropped");
+        assert_eq!(sent.message, "hello");
+        assert_eq!(r.hc.sent_chat_message(&sent).channel_id, Some(0));
+        let (t, p) = next(&mut r);
+        assert_eq!(t, TYPE_TEXT_MESSAGE);
+        assert_eq!(proto::TextMessage::decode(&p[..]).unwrap().message, "hello");
+    }
+
+    #[test]
+    fn cert_hash_is_lowercase_sha1_hex() {
+        assert_eq!(
+            cert_sha1_hex(b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // serializes use of the global manager
+    async fn register_teardown_posts_results_and_retires() {
+        let _g = testing::fake_lock();
+        let mut r = rig(16);
+        sync(&r, 3);
+        let id = r.hc.register();
+        assert_eq!(r.hc.register(), id, "registration happens once");
+        let m = crate::plugin_host::manager();
+        assert_eq!(m.connections.generation(id), Some(1));
+        let conn = m.connections.get(id).expect("registered");
+        assert!(conn.snapshot().synchronized);
+        // An extension plugin bound to this connection observes the events.
+        let key = "fake-client-teardown";
+        let plugin = m
+            .activate(testing::fake_extension_activation(key, 0))
+            .unwrap();
+        if plugin.binding().bound() != Some(id) {
+            m.bind_to_connection(key, id).unwrap();
+        }
+        crate::plugin_host::dispatcher::plugin_main()
+            .call_api(|| ())
+            .unwrap();
+        testing::fake_log_take();
+        conn.perform_server_action(plugin.id, 1, ServerAction::SetComment { html: "x".into() })
+            .unwrap();
+        let _ = next(&mut r);
+        r.hc.teardown().await;
+        // teardown awaited the flush, so delivery happened before the retire.
+        let log = testing::fake_log_take();
+        let result = format!(
+            "ev:{}:{}:1:{}:{}",
+            crate::plugin_host::ext::abi::SWIMBLE_EV_SERVER_ACTION_RESULT,
+            id.raw(),
+            SWIMBLE_NOT_FOUND,
+            r#"{"error":"disconnected"}"#
+        );
+        let results: Vec<_> = log
+            .iter()
+            .filter(|l| {
+                l.starts_with(&format!(
+                    "ev:{}:",
+                    crate::plugin_host::ext::abi::SWIMBLE_EV_SERVER_ACTION_RESULT
+                ))
+            })
+            .collect();
+        assert_eq!(results, vec![&result], "exactly one result: {log:?}");
+        let disc = format!("disconnected:{}", id.raw());
+        let pos_res = log.iter().position(|l| *l == result).unwrap();
+        let pos_disc = log
+            .iter()
+            .position(|l| *l == disc)
+            .unwrap_or_else(|| panic!("ServerDisconnected delivered before retire: {log:?}"));
+        assert!(pos_res < pos_disc, "{log:?}");
+        assert!(m.connections.get(id).is_none());
+        assert_eq!(r.hc.actions.lock().len(), 0);
+        assert_eq!(
+            conn.send_plugin_data(&[1], b"", "x"),
+            Err(HostError::ConnectionNotFound)
+        );
+        // Idempotent, also through the drop guard: nothing is posted again.
+        r.hc.teardown().await;
+        drop(HostConnGuard(Arc::clone(&r.hc)));
+        m.post_and_flush(HostEvent::AppState { foreground: true })
+            .await
+            .unwrap();
+        let log = testing::fake_log_take();
+        assert!(!log.iter().any(|l| *l == disc || *l == result), "{log:?}");
+        m.deactivate(plugin.id).unwrap();
+        testing::fake_log_take();
+    }
+
+    #[test]
+    fn apply_self_flags_reports_only_real_changes() {
+        let r = rig(4);
+        assert_eq!(
+            apply_self_flags(&r.state, Some(true), None),
+            None,
+            "no local user yet"
+        );
+        sync(&r, 3);
+        assert_eq!(
+            apply_self_flags(&r.state, Some(true), None),
+            Some((3, vec![UserField::SelfMute]))
+        );
+        assert_eq!(
+            apply_self_flags(&r.state, Some(true), None),
+            Some((3, vec![]))
+        );
+        // Deafening while muted only changes SelfDeaf.
+        assert_eq!(
+            apply_self_flags(&r.state, Some(true), Some(true)),
+            Some((3, vec![UserField::SelfDeaf]))
+        );
+        // Undeafen leaves self-mute alone.
+        assert_eq!(
+            apply_self_flags(&r.state, None, Some(false)),
+            Some((3, vec![UserField::SelfDeaf]))
+        );
+        let st = r.state.read().unwrap();
+        let u = &st.users[&3];
+        assert!(u.is_self_muted && !u.is_self_deafened);
+    }
+
+    #[test]
+    fn self_mute_echo_reports_exactly_one_change() {
+        let mut r = rig(8);
+        sync(&r, 3);
+        let conn = ConnId(77);
+        // Optimistic write (as set_self_mute does) reports the change...
+        let change = apply_self_flags(&r.state, Some(true), None);
+        assert_eq!(change, Some((3, vec![UserField::SelfMute])));
+        // ...and Murmur's echo, processed like the reader does, adds nothing.
+        let echo = proto::UserState {
+            session: Some(3),
+            self_mute: Some(true),
+            ..Default::default()
+        };
+        let mut st = r.state.write().unwrap();
+        let prev = st.users.get(&3).cloned().unwrap();
+        let prev_blobs = st.user_blobs.get(&3).cloned().unwrap_or_default();
+        let now = st.update_user(echo);
+        let blobs = st.user_blobs.get(&3).cloned().unwrap_or_default();
+        assert!(user_state_events(conn, Some((&prev, &prev_blobs)), (&now, &blobs)).is_empty());
+        drop(st);
+        let _ = r.rx.try_recv();
+    }
+
+    #[test]
+    fn local_transmission_posts_own_talking_and_transmission() {
+        let _g = testing::fake_lock();
+        let r = rig(8);
+        sync(&r, 3);
+        let id = r.hc.register();
+        let m = crate::plugin_host::manager();
+        let key = "fake-client-transmission";
+        let plugin = m
+            .activate(testing::fake_extension_activation(key, 0))
+            .unwrap();
+        if plugin.binding().bound() != Some(id) {
+            m.bind_to_connection(key, id).unwrap();
+        }
+        let pm = crate::plugin_host::dispatcher::plugin_main();
+        pm.call_api(|| ()).unwrap();
+        m.mirror.set_transmission_mode(2);
+        testing::fake_log_take();
+        post_local_transmission(&r.hc, &r.state, true);
+        assert_eq!(
+            r.hc.snapshot().user(3).unwrap().talking,
+            crate::plugin_host::mumble_ffi::TalkingState::TALKING
+        );
+        assert!(r.state.read().unwrap().users[&3].is_talking);
+        post_local_transmission(&r.hc, &r.state, false);
+        m.post_and_flush(HostEvent::AppState { foreground: true })
+            .blocking_recv()
+            .unwrap();
+        let log = testing::fake_log_take();
+        assert_eq!(
+            r.hc.snapshot().user(3).unwrap().talking,
+            crate::plugin_host::mumble_ffi::TalkingState::PASSIVE
+        );
+        let tx_prefix = format!(
+            "ev:{}:{}:",
+            crate::plugin_host::ext::abi::SWIMBLE_EV_TRANSMISSION,
+            id.raw()
+        );
+        let tx: Vec<_> = log.iter().filter(|l| l.starts_with(&tx_prefix)).collect();
+        assert_eq!(tx.len(), 2, "{log:#?}");
+        assert!(
+            tx[0].contains(r#""mode":"push_to_talk""#) && tx[0].contains(r#""talking":true"#),
+            "{tx:?}"
+        );
+        assert!(tx[1].contains(r#""talking":false"#), "{tx:?}");
+        m.mirror.set_transmission_mode(0);
+        m.deactivate(plugin.id).unwrap();
+        r.hc.teardown_now();
+        testing::fake_log_take();
+    }
+
+    #[test]
+    fn host_conn_self_mute_posts_user_state_to_plugins() {
+        let _g = testing::fake_lock();
+        let mut r = rig(8);
+        sync(&r, 3);
+        let id = r.hc.register();
+        let m = crate::plugin_host::manager();
+        let key = "fake-client-selfmute";
+        let plugin = m
+            .activate(testing::fake_extension_activation(key, 0))
+            .unwrap();
+        if plugin.binding().bound() != Some(id) {
+            m.bind_to_connection(key, id).unwrap();
+        }
+        let pm = crate::plugin_host::dispatcher::plugin_main();
+        pm.call_api(|| ()).unwrap();
+        testing::fake_log_take();
+        let conn = m.connections.get(id).unwrap();
+        conn.set_self_mute(true).unwrap();
+        let (t, _) = next(&mut r);
+        assert_eq!(t, TYPE_USER_STATE);
+        assert!(r.hc.snapshot().user(3).unwrap().self_mute);
+        conn.set_self_mute(true).unwrap(); // no change: no event
+        let _ = next(&mut r);
+        conn.set_self_deaf(true).unwrap();
+        let _ = next(&mut r);
+        m.post_and_flush(HostEvent::AppState { foreground: true })
+            .blocking_recv()
+            .unwrap();
+        let prefix = format!(
+            "ev:{}:{}:3:",
+            crate::plugin_host::ext::abi::SWIMBLE_EV_USER_STATE,
+            id.raw()
+        );
+        let user_events: Vec<_> = testing::fake_log_take()
+            .into_iter()
+            .filter(|l| l.starts_with(&prefix))
+            .collect();
+        assert_eq!(user_events.len(), 2, "{user_events:?}");
+        assert!(
+            user_events[0].contains(r#""changed":["self_mute"]"#),
+            "{user_events:?}"
+        );
+        assert!(
+            user_events[1].contains(r#""changed":["self_deaf"]"#),
+            "{user_events:?}"
+        );
+        m.deactivate(plugin.id).unwrap();
+        r.hc.teardown_now();
+        testing::fake_log_take();
+    }
+
+    #[test]
+    fn refresh_if_synced_skips_before_server_sync() {
+        let r = rig(4);
+        r.state.write().unwrap().update_user(proto::UserState {
+            session: Some(5),
+            name: Some("early".into()),
+            channel_id: Some(0),
+            ..Default::default()
+        });
+        r.hc.refresh_if_synced();
+        assert!(r.hc.snapshot().user(5).is_none(), "no rebuild before sync");
+        r.state.write().unwrap().is_synced = true;
+        r.hc.refresh_if_synced();
+        assert_eq!(r.hc.snapshot().user(5).unwrap().name, "early");
+    }
+
+    #[test]
+    fn concurrent_refresh_and_talking_patch_keep_latest() {
+        let r = rig(4);
+        sync(&r, 3);
+        let hc = Arc::clone(&r.hc);
+        let state = Arc::clone(&r.state);
+        let t = std::thread::spawn(move || {
+            for i in 0..500 {
+                let ts = if i % 2 == 0 {
+                    TalkingState::Talking
+                } else {
+                    TalkingState::Shout
+                };
+                state.write().unwrap().set_user_talking(3, true, ts);
+                hc.talking_changed(3, ts);
+            }
+        });
+        for _ in 0..500 {
+            r.hc.refresh();
+        }
+        t.join().unwrap();
+        // Last write was Shout (i = 499); every rebuild after it reads it too.
+        assert_eq!(r.hc.snapshot().user(3).unwrap().talking, 3);
+    }
+
+    #[test]
+    fn drop_guard_retires_without_regular_teardown() {
+        let _g = testing::fake_lock();
+        let r = rig(4);
+        let id = r.hc.register();
+        let m = crate::plugin_host::manager();
+        assert!(m.connections.get(id).is_some());
+        drop(HostConnGuard(Arc::clone(&r.hc)));
+        assert!(m.connections.get(id).is_none());
+    }
+
+    #[test]
+    fn blob_states_flow_into_snapshot() {
+        let r = rig(4);
+        sync(&r, 3);
+        r.state.write().unwrap().update_user(proto::UserState {
+            session: Some(3),
+            comment_hash: Some(vec![0xab; 20]),
+            ..Default::default()
+        });
+        r.hc.refresh();
+        assert_eq!(
+            r.hc.snapshot().user(3).unwrap().comment,
+            BlobState::Unsynchronized
+        );
+        r.state.write().unwrap().update_user(proto::UserState {
+            session: Some(3),
+            comment: Some("long".into()),
+            ..Default::default()
+        });
+        r.hc.refresh();
+        assert_eq!(
+            r.hc.snapshot().user(3).unwrap().comment,
+            BlobState::Known("long".into())
+        );
     }
 }

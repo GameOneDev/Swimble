@@ -40,6 +40,13 @@ public struct AudioInputSettingsTab: View {
                         .frame(maxWidth: .infinity)
                     }
 
+                    if let problem = store.audioEngine?.lastError ?? store.audioEngine?.statusNote {
+                        Label(problem, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     Divider()
 
                     SettingsToggleRow(

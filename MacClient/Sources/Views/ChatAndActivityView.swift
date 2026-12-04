@@ -471,6 +471,9 @@ public struct ChatAndActivityView: View {
 
             // Docked Voice Controls & Compose Field
             VStack(spacing: 12) {
+                // Plugin capture chips ("<Plugin>: sharing [Stop]"), only while sharing
+                CaptureChipView()
+
                 // Docked Voice HUD centered cleanly above the compose bar
                 FloatingVoiceHUD(store: store)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -595,7 +598,9 @@ public struct ChatAndActivityView: View {
                 stageImage(img)
                 return true
             }
-            return false
+            // This inner destination swallows the drop, so forward plugin
+            // bundles/libraries to the window-level installer here.
+            return PluginInstallFlow.handleDrop(urls)
         } isTargeted: { targeted in
             withAnimation(.easeInOut(duration: 0.15)) {
                 isDropTargeted = targeted
@@ -931,7 +936,7 @@ struct RemoteChatImageView: View {
     @State private var loadedImage: NSImage? = nil
     @State private var isLoading: Bool = true
     @State private var loadFailed: Bool = false
-    private var settings = SettingsState.shared
+    private let settings = SettingsState.shared
     private var blocked: Bool { settings.doNotEmbedExternalImages }
 
     // Explicit: the private defaulted properties above make the synthesized

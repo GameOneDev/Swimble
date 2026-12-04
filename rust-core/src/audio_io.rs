@@ -13,6 +13,8 @@ use std::{
     time::Duration,
 };
 const CAPACITY: usize = 8192;
+/// Largest capture callback accepted (split into CAPACITY blocks): 1 s at 384 kHz.
+const MAX_CAPTURE_FRAMES: usize = 384_000;
 pub struct Capture {
     pub samples: [f32; CAPACITY],
     pub len: usize,
@@ -40,7 +42,9 @@ pub struct AudioPort {
 unsafe impl Sync for AudioPort {}
 impl AudioPort {
     pub fn new() -> Arc<Self> {
-        let (cp, cc) = rtrb::RingBuffer::new(16);
+        // Sink-node capture delivers a block every I/O cycle (~3-10 ms);
+        // 64 blocks keep roughly 100-600 ms of headroom for a stalled worker.
+        let (cp, cc) = rtrb::RingBuffer::new(64);
         let (sp, sc) = rtrb::RingBuffer::new(9600 * 2);
         Arc::new(Self {
             capture: UnsafeCell::new(cp),
@@ -79,24 +83,30 @@ impl AudioPort {
 }
 #[no_mangle]
 pub unsafe extern "C" fn swimble_audio_release(handle: u64) {
-    if handle != 0 {
-        drop(Arc::from_raw(handle as *const AudioPort));
-    }
+    // Never unwind into CoreAudio/Swift.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle != 0 {
+            drop(Arc::from_raw(handle as *const AudioPort));
+        }
+    }));
 }
 #[no_mangle]
 pub unsafe extern "C" fn swimble_audio_active(handle: u64, active: bool) {
-    if let Some(p) = (handle as *const AudioPort).as_ref() {
-        p.active.store(active, Ordering::Release);
-        if !active {
-            // Called only after the engine stops. Serialize with the producer
-            // before draining old playback, so reconnect cannot replay a tail.
-            let _producer = p.output.lock().unwrap();
-            if !p.playback_busy.swap(true, Ordering::Acquire) {
-                while (&mut *p.playback.get()).pop().is_ok() {}
-                p.playback_busy.store(false, Ordering::Release);
+    // Never unwind into CoreAudio/Swift.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(p) = (handle as *const AudioPort).as_ref() {
+            p.active.store(active, Ordering::Release);
+            if !active {
+                // Called only after the engine stops. Serialize with the producer
+                // before draining old playback, so reconnect cannot replay a tail.
+                let _producer = p.output.lock().unwrap_or_else(|e| e.into_inner());
+                if !p.playback_busy.swap(true, Ordering::Acquire) {
+                    while (&mut *p.playback.get()).pop().is_ok() {}
+                    p.playback_busy.store(false, Ordering::Release);
+                }
             }
         }
-    }
+    }));
 }
 #[no_mangle]
 pub unsafe extern "C" fn swimble_audio_capture(
@@ -107,42 +117,48 @@ pub unsafe extern "C" fn swimble_audio_capture(
     gain: f32,
     target: i32,
 ) {
-    let Some(p) = (handle as *const AudioPort).as_ref() else {
-        return;
-    };
-    if !p.active.load(Ordering::Acquire)
-        || samples.is_null()
-        || len == 0
-        || len as usize > CAPACITY
-        || !(8000..=384000).contains(&rate)
-        || !gain.is_finite()
-    {
-        return;
-    }
-    if p.capture_busy.swap(true, Ordering::Acquire) {
-        p.overruns.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    let mut block = Capture {
-        samples: [0.0; CAPACITY],
-        len: len as usize,
-        rate,
-        target,
-    };
-    for (out, &sample) in block.samples[..len as usize]
-        .iter_mut()
-        .zip(std::slice::from_raw_parts(samples, len as usize))
-    {
-        *out = if sample.is_finite() {
-            (sample * gain).clamp(-1.0, 1.0)
-        } else {
-            0.0
+    // Never unwind into CoreAudio/Swift.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(p) = (handle as *const AudioPort).as_ref() else {
+            return;
         };
-    }
-    if (&mut *p.capture.get()).push(block).is_err() {
-        p.overruns.fetch_add(1, Ordering::Relaxed);
-    }
-    p.capture_busy.store(false, Ordering::Release);
+        if !p.active.load(Ordering::Acquire)
+            || samples.is_null()
+            || len == 0
+            || len as usize > MAX_CAPTURE_FRAMES
+            || !(8000..=384000).contains(&rate)
+            || !gain.is_finite()
+        {
+            return;
+        }
+        if p.capture_busy.swap(true, Ordering::Acquire) {
+            p.overruns.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Hardware buffers can exceed one block (taps deliver ~100 ms, so
+        // 9600 frames at 96 kHz); split them instead of dropping them.
+        let input = std::slice::from_raw_parts(samples, len as usize);
+        for part in input.chunks(CAPACITY) {
+            let mut block = Capture {
+                samples: [0.0; CAPACITY],
+                len: part.len(),
+                rate,
+                target,
+            };
+            for (out, &sample) in block.samples[..part.len()].iter_mut().zip(part) {
+                *out = if sample.is_finite() {
+                    (sample * gain).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+            if (&mut *p.capture.get()).push(block).is_err() {
+                p.overruns.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        p.capture_busy.store(false, Ordering::Release);
+    }));
 }
 #[no_mangle]
 pub unsafe extern "C" fn swimble_audio_playback(
@@ -152,48 +168,70 @@ pub unsafe extern "C" fn swimble_audio_playback(
     frames: u32,
     gain: f32,
 ) {
-    if left.is_null() || right.is_null() || frames as usize > CAPACITY {
-        return;
-    }
-    let Some(p) = (handle as *const AudioPort).as_ref() else {
-        return;
-    };
-    if p.playback_busy.swap(true, Ordering::Acquire) {
-        std::ptr::write_bytes(left, 0, frames as usize);
-        std::ptr::write_bytes(right, 0, frames as usize);
-        return;
-    }
-    let consumer = &mut *p.playback.get();
-    let mut missing = false;
-    for i in 0..frames as usize {
-        let l = consumer.pop().unwrap_or_else(|_| {
-            missing = true;
-            0.0
-        });
-        let r = consumer.pop().unwrap_or(0.0);
-        *left.add(i) = (l * gain).clamp(-1.0, 1.0);
-        *right.add(i) = (r * gain).clamp(-1.0, 1.0);
-    }
-    if missing {
-        p.underruns.fetch_add(1, Ordering::Relaxed);
-    }
-    p.playback_busy.store(false, Ordering::Release);
+    // Never unwind into CoreAudio/Swift.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if left.is_null() || right.is_null() || frames as usize > CAPACITY {
+            return;
+        }
+        let Some(p) = (handle as *const AudioPort).as_ref() else {
+            return;
+        };
+        if p.playback_busy.swap(true, Ordering::Acquire) {
+            std::ptr::write_bytes(left, 0, frames as usize);
+            std::ptr::write_bytes(right, 0, frames as usize);
+            return;
+        }
+        let consumer = &mut *p.playback.get();
+        let mut missing = false;
+        for i in 0..frames as usize {
+            let l = consumer.pop().unwrap_or_else(|_| {
+                missing = true;
+                0.0
+            });
+            let r = consumer.pop().unwrap_or(0.0);
+            *left.add(i) = (l * gain).clamp(-1.0, 1.0);
+            *right.add(i) = (r * gain).clamp(-1.0, 1.0);
+        }
+        if missing {
+            p.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        p.playback_busy.store(false, Ordering::Release);
+    }));
 }
+/// Worker period (capture drain and playback refill).
+const WORKER_TICK: Duration = Duration::from_millis(5);
+
+/// Start the audio worker of `client` on its own `std::thread` (not a tokio
+/// task: plugin audio hooks run on it, outside the mixer lock, and must never
+/// stall the runtime). It exits once the client is dropped.
 pub fn start_worker(client: Weak<crate::MumbleClient>) {
-    let Some(owner) = client.upgrade() else {
+    if client.upgrade().is_none() {
         return;
-    };
-    owner.runner.spawn(async move {
+    }
+    let spawned = std::thread::Builder::new()
+        .name("swimble-audio-worker".into())
+        .spawn(move || worker_loop(client));
+    if let Err(e) = spawned {
+        eprintln!("[audio] worker thread failed to start: {e}");
+    }
+}
+
+fn worker_loop(client: Weak<crate::MumbleClient>) {
+    {
         let mut source_rate = 48000;
         let mut resampler: Option<SincFixedIn<f32>> = None;
         // Queue only permitted recording audio and explicitly enabled local
         // preview audio. Closed-gate mic samples must never reach the WAV.
         let mut mic = VecDeque::<[f32; 2]>::with_capacity(19200);
         let mut was_transmitting = false;
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_tick = std::time::Instant::now();
         loop {
-            tick.tick().await;
+            // Fixed-rate schedule; missed ticks are skipped, not bunched.
+            let now = std::time::Instant::now();
+            if next_tick > now {
+                std::thread::sleep(next_tick - now);
+            }
+            next_tick = (next_tick + WORKER_TICK).max(std::time::Instant::now());
             let Some(client) = client.upgrade() else {
                 break;
             };
@@ -204,12 +242,18 @@ pub fn start_worker(client: Weak<crate::MumbleClient>) {
                 if let Some(converter) = resampler.as_mut() {
                     converter.reset();
                 }
+                if was_transmitting {
+                    client.local_transmission_changed(false);
+                }
                 was_transmitting = false;
                 drop(client);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                tick.reset();
+                std::thread::sleep(Duration::from_millis(50));
+                next_tick = std::time::Instant::now();
                 continue;
             }
+            let conn = client
+                .plugin_connection_id()
+                .map(crate::plugin_host::connections::ConnId);
             loop {
                 let block = port.input.lock().unwrap().pop();
                 let Ok(block) = block else { break };
@@ -241,9 +285,11 @@ pub fn start_worker(client: Weak<crate::MumbleClient>) {
                     if let Some(converter) = resampler.as_mut() {
                         converter.reset();
                     }
+                    // Own talking state / SWIMBLE_EV_TRANSMISSION for plugins.
+                    client.local_transmission_changed(transmitting);
                 }
                 was_transmitting = transmitting;
-                let converted = if let Some(ref mut converter) = resampler {
+                let mut converted = if let Some(ref mut converter) = resampler {
                     let _ = converter.set_chunk_size(block.len);
                     converter
                         .process(&[&block.samples[..block.len]], None)
@@ -253,6 +299,9 @@ pub fn start_worker(client: Weak<crate::MumbleClient>) {
                 } else {
                     block.samples[..block.len].to_vec()
                 };
+                // Plugin hooks and transmitted plugin sources, outside every
+                // lock, before metering, recording and encoding.
+                crate::audio_mixer::AudioMixer::process_capture(conn, &mut converted, transmitting);
                 if mic.len() + converted.len() > 19200 {
                     mic.clear();
                 }
@@ -322,12 +371,32 @@ pub fn start_worker(client: Weak<crate::MumbleClient>) {
                 }
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_splits_buffers_larger_than_one_block() {
+        let port = AudioPort::new();
+        port.active.store(true, Ordering::Release);
+        let handle = Arc::as_ptr(&port) as u64;
+        // A 96 kHz tap buffer of ~100 ms is bigger than one block.
+        let input = vec![0.25f32; 9600];
+        unsafe { swimble_audio_capture(handle, input.as_ptr(), 9600, 96000, 2.0, 3) };
+        let mut consumer = port.input.lock().unwrap();
+        let mut total = 0;
+        let mut blocks = 0;
+        while let Ok(block) = consumer.pop() {
+            assert_eq!((block.rate, block.target), (96000, 3));
+            assert!(block.samples[..block.len].iter().all(|&s| s == 0.5));
+            total += block.len;
+            blocks += 1;
+        }
+        assert_eq!((total, blocks), (9600, 2));
+        assert_eq!(port.overruns.load(Ordering::Relaxed), 0);
+    }
     #[test]
     fn stateful_resampling_preserves_duration_across_variable_blocks() {
         let mut converter = SincFixedIn::<f32>::new(

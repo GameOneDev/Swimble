@@ -4,6 +4,10 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard ProcessInfo.processInfo.environment["SWIMBLE_TESTING"] != "1" else { return }
+        // Holding Option at launch starts the plugin host in safe mode (nothing auto-loads).
+        PluginCenter.shared.startBootstrap(safeMode: NSEvent.modifierFlags.contains(.option))
+        // Video bridge, capture services and device list (before any plugin loads).
+        PluginMediaHandler.shared.install()
         LocalControl.shared.start()
         UpdateChecker.shared.checkAtLaunchIfEnabled()
         switch SettingsState.shared.uiTheme {
@@ -76,7 +80,7 @@ struct SwimbleApp: App {
     @FocusedValue(\.mumbleStore) private var focusedStore: MumbleStore?
 
     private var activeStore: MumbleStore? {
-        focusedStore ?? MumbleStore.shared
+        focusedStore ?? GlobalPTT.shared.activeStore ?? MumbleStore.shared
     }
 
     private var trayIcon: String {
@@ -204,6 +208,59 @@ struct SwimbleApp: App {
                 .keyboardShortcut("s", modifiers: [.command, .option])
             }
 
+            CommandMenu("Plugins") {
+                Button("Install Plugin…") {
+                    PluginInstallFlow.presentOpenPanel(origin: .mainWindow)
+                }
+                .disabled(!PluginCenter.shared.isAvailable)
+
+                Button("Check for Plugin Updates…") {
+                    PluginUpdateController.shared.checkNow(userInitiated: true, origin: .mainWindow)
+                }
+                .disabled(!PluginCenter.shared.isBootstrapped || PluginUpdateController.shared.isBusy)
+
+                OpenSettingsButton(title: "Plugin Settings…", store: activeStore, tab: .plugins)
+
+                if PluginCenter.shared.safeMode {
+                    Divider()
+                    Text("Safe Mode: plugins were not loaded")
+                }
+
+                let bindable = PluginCenter.shared.plugins.filter { $0.loaded && $0.kind != .legacy && $0.binding == .boundConnection }
+                if !bindable.isEmpty {
+                    Divider()
+                    Menu("Use in This Window") {
+                        let windowConn = activeStore?.client?.pluginConnectionId()
+                        ForEach(bindable, id: \.key) { info in
+                            Toggle(info.name, isOn: Binding(
+                                get: { windowConn != nil && info.boundConnection == windowConn },
+                                set: { isOn in
+                                    // Already bound here: nothing to undo (a plugin is always bound somewhere).
+                                    guard isOn else { return }
+                                    PluginCenter.shared.lastError = nil
+                                    PluginCenter.shared.bindToWindow(info.key, store: activeStore)
+                                    if let message = PluginCenter.shared.lastError {
+                                        PluginInstallFlow.presentError(title: "Could not use \(info.name) in this window", message: message)
+                                    }
+                                }
+                            ))
+                        }
+                    }
+                    .disabled(activeStore?.connectionStatus != .connected)
+                }
+
+                let pages = PluginCenter.shared.pluginsWithSettingsPage
+                if !pages.isEmpty {
+                    Divider()
+                    ForEach(pages, id: \.key) { info in
+                        OpenSettingsButton(title: "\(info.name) Settings…", store: activeStore, tab: .pluginPage(info.key))
+                    }
+                }
+
+                // Plugin items (`app_menu` slot).
+                PluginMenuSlotView(slot: "app_menu")
+            }
+
             CommandMenu("Configure") {
                 Button("Audio Wizard...") {
                     activeStore?.activeModal = .audioWizard
@@ -223,10 +280,8 @@ struct SwimbleApp: App {
 
                 Divider()
 
-                Button("Settings...") {
-                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                }
-                .keyboardShortcut(",", modifiers: [.command])
+                // ⌘, belongs to the system "Settings…" item in the app menu.
+                OpenSettingsButton(title: "Settings...", store: activeStore)
             }
         }
 
@@ -239,6 +294,9 @@ struct SwimbleApp: App {
                     .padding(40)
             }
         }
+
+        // Plugin windows (`ui->open_window`, slot `window:<id>`)
+        PluginWindowScene()
 
         // Menu Bar Companion for Gaming & Background Control
         MenuBarExtra("Swimble", systemImage: trayIcon) {
@@ -371,9 +429,7 @@ struct SwimbleApp: App {
 
                     Divider()
 
-                    Button("Settings...") {
-                        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                    }
+                    OpenSettingsButton(title: "Settings...", store: store)
                 }
 
                 Divider()
@@ -394,6 +450,9 @@ struct SwimbleApp: App {
                 }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
             }
+
+            // Plugin items (`menubar` slot)
+            PluginMenuSlotView(slot: "menubar")
 
             Divider()
 
@@ -433,6 +492,15 @@ struct ServerWindowView: View {
             .onOpenURL { url in
                 MumbleURLHandler.shared.handle(url: url)
             }
+            // Dropping a .mumble_plugin (or .dylib) onto the window installs it.
+            .dropDestination(for: URL.self) { urls, _ in
+                PluginInstallFlow.handleDrop(urls)
+            }
+            .pluginTrustSheet(origin: .mainWindow, store: store)
+            .pluginUpdateSheet(origin: .mainWindow, store: store)
+            // "‹Plugin› asks" sheets and plugin windows requested by the host.
+            .pluginPrompts(store: store)
+            .pluginWindowOpener()
             .onAppear {
                 if let pending = MumbleURLHandler.shared.consumePendingLink() {
                     didPromptInitialConnect = true

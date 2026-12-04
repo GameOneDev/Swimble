@@ -2,18 +2,54 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
-    case audioInput = "Audio Input"
-    case audioOutput = "Audio Output"
-    case userInterface = "User Interface"
-    case shortcuts = "Shortcuts"
-    case network = "Network"
-    case messages = "Messages"
-    case overlay = "Overlay"
-    case tokens = "Access Tokens"
-    case certificates = "Certificates"
+/// Settings sections. Built-in tabs plus the Plugins tab and one page per
+/// plugin that has a settings page (`swimble.settings` schema or a `settings` tree).
+public enum SettingsTab: Hashable, Identifiable, Sendable, CaseIterable {
+    case audioInput
+    case audioOutput
+    case userInterface
+    case shortcuts
+    case network
+    case messages
+    case overlay
+    case tokens
+    case certificates
+    case plugins
+    /// The settings page of the plugin with this key.
+    case pluginPage(String)
 
-    public var id: String { rawValue }
+    /// Built-in tabs (plugin pages are listed dynamically).
+    public static let allCases: [SettingsTab] = [
+        .audioInput, .audioOutput, .userInterface, .shortcuts, .network, .messages, .overlay, .tokens, .certificates, .plugins,
+    ]
+
+    public var id: String {
+        if case .pluginPage(let key) = self { return "plugin:\(key)" }
+        return rawValue
+    }
+
+    /// Display name of built-in tabs; the plugin key for plugin pages (use `title`).
+    public var rawValue: String {
+        switch self {
+        case .audioInput: return "Audio Input"
+        case .audioOutput: return "Audio Output"
+        case .userInterface: return "User Interface"
+        case .shortcuts: return "Shortcuts"
+        case .network: return "Network"
+        case .messages: return "Messages"
+        case .overlay: return "Overlay"
+        case .tokens: return "Access Tokens"
+        case .certificates: return "Certificates"
+        case .plugins: return "Plugins"
+        case .pluginPage(let key): return key
+        }
+    }
+
+    /// Sidebar and header title (plugin pages show the plugin's name).
+    @MainActor public var title: String {
+        if case .pluginPage(let key) = self { return PluginCenter.shared.displayName(for: key) }
+        return rawValue
+    }
 
     public var iconName: String {
         switch self {
@@ -26,107 +62,14 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .overlay: return "pip.fill"
         case .tokens: return "key.fill"
         case .certificates: return "person.badge.shield.checkmark.fill"
+        case .plugins: return "puzzlepiece.extension.fill"
+        case .pluginPage: return "puzzlepiece.extension"
         }
     }
 
     // Backward compatibility aliases
     public static var general: SettingsTab { .userInterface }
     public static var audio: SettingsTab { .audioInput }
-}
-
-/// Comprehensive Settings dialog supporting Audio Input, Audio Output, User Interface,
-/// Shortcuts, Network, Messages, Overlay, Access Tokens, and Certificates with persistence footer controls.
-public struct SettingsModal: View {
-    @Bindable public var store: MumbleStore
-    @Binding public var isPresented: Bool
-    @State public var selectedTab: SettingsTab = .audioInput
-
-    @State private var newTokenText: String = ""
-
-    public init(store: MumbleStore, isPresented: Binding<Bool>, initialTab: SettingsTab = .audioInput) {
-        self.store = store
-        self._isPresented = isPresented
-        self._selectedTab = State(initialValue: initialTab)
-    }
-
-    public var body: some View {
-        NavigationSplitView(columnVisibility: .constant(.all)) {
-            List(SettingsTab.allCases, selection: $selectedTab) { tab in
-                Label(tab.rawValue, systemImage: tab.iconName)
-                    .font(.system(size: 13, weight: .medium))
-                    .padding(.vertical, 2)
-                    .tag(tab)
-            }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 220)
-            .toolbar(removing: .sidebarToggle)
-        } detail: {
-            VStack(spacing: 0) {
-                // Header Bar
-                HStack {
-                    HStack(spacing: 8) {
-                        Image(systemName: selectedTab.iconName)
-                            .font(.title3)
-                            .foregroundStyle(store.accentTint)
-                        Text(selectedTab.rawValue)
-                            .font(.title3.bold())
-                    }
-
-                    Spacer()
-
-                    Button("Close") {
-                        isPresented = false
-                    }
-                    .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 14)
-                .background(Color(NSColor.windowBackgroundColor).opacity(0.85))
-
-                Divider()
-
-                // Content View for Selected Tab
-                Group {
-                    switch selectedTab {
-                    case .audioInput:
-                        AudioInputSettingsTab(store: store)
-                    case .audioOutput:
-                        AudioOutputSettingsTab(store: store)
-                    case .userInterface:
-                        UserInterfaceSettingsTab(store: store)
-                    case .shortcuts:
-                        ShortcutsSettingsTab(store: store)
-                    case .network:
-                        NetworkSettingsTab(store: store)
-                    case .messages:
-                        MessagesSettingsTab(store: store)
-                    case .overlay:
-                        OverlaySettingsTab(store: store)
-                    case .tokens:
-                        AccessTokensSettingsTab(store: store, newTokenText: $newTokenText)
-                    case .certificates:
-                        CertificatesSettingsTab(store: store)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                Divider()
-
-                // 8. Settings Footer Actions
-                SettingsFooterView(store: store, currentTab: selectedTab) {
-                    isPresented = false
-                }
-            }
-        }
-        .toolbar(removing: .sidebarToggle)
-        .frame(minWidth: 840, idealWidth: 900, minHeight: 620, idealHeight: 680)
-        .modifier(AudioPreviewLifecycle(store: store, tab: selectedTab))
-        .onDisappear {
-            SettingsState.shared.apply(to: store)
-        }
-    }
 }
 
 // MARK: - Access Tokens Settings Tab

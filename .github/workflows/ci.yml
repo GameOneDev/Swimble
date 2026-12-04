@@ -13,9 +13,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-core
+          workspaces: |
+            rust-core
+            rust-core/sdk
           cache-on-failure: true
       - run: sudo apt-get update && sudo apt-get install -y libopus-dev protobuf-compiler libssl-dev g++
+      # Plugin SDK (its own workspace and Cargo.lock) and the sample plugins:
+      # layout tests against the C headers, SDK unit tests, and release
+      # .mumble_plugin bundles of every sample. rust-core's tests/sdk_samples.rs
+      # (run below) loads the samples through the real host.
+      - name: Plugin SDK and samples
+        run: |
+          cargo test --manifest-path rust-core/sdk/Cargo.toml --locked --workspace
+          ./scripts/package_plugin_example.sh all --out build/plugins
       - name: Start local Murmur fixture
         run: |
           docker pull mumblevoip/mumble-server:latest
@@ -43,7 +53,9 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust-core
+          workspaces: |
+            rust-core
+            rust-core/sdk
           cache-on-failure: true
       # Opus is built from source for both slices by build_opus.sh; only the
       # build tools come from Homebrew.
@@ -63,6 +75,38 @@ jobs:
             [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] \
               || { echo "Missing architecture in $artifact"; exit 1; }
           done
+      # Universal sample .mumble_plugin bundles: exercises the macOS-only
+      # packaging paths (apple --target builds, -dynamiclib for the C sample,
+      # lipo) and checks every library is universal and exports the Mumble
+      # and Swimble entry points from the Mach-O dylib.
+      - name: Package and verify universal sample plugins
+        run: |
+          set -euo pipefail
+          SWIMBLE_ARCHS="arm64 x86_64" ./scripts/package_plugin_example.sh all --out build/plugins
+          for bundle in build/plugins/*.mumble_plugin; do
+            dir="$(mktemp -d)"
+            unzip -q "$bundle" -d "$dir"
+            for arch in universal x64 x86_64 arm64; do
+              grep -q "arch=\"$arch\"" "$dir/manifest.xml" \
+                || { echo "$bundle: manifest has no arch=\"$arch\" entry"; exit 1; }
+            done
+            for lib in "$dir"/*.dylib; do
+              archs="$(lipo -archs "$lib")"
+              echo "$bundle: $(basename "$lib"): $archs"
+              [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] \
+                || { echo "Missing architecture in $lib"; exit 1; }
+              for arch in arm64 x86_64; do
+                syms="$(nm -gU -arch "$arch" "$lib")"
+                for sym in _mumble_init _mumble_getName _mumble_getAPIVersion \
+                    _mumble_registerAPIFunctions _mumble_releaseResource \
+                    _mumble_shutdown _swimble_plugin_attach _swimble_plugin_abi_version; do
+                  grep -qw -- "$sym" <<< "$syms" \
+                    || { echo "$lib ($arch) does not export $sym"; exit 1; }
+                done
+              done
+            done
+            rm -rf "$dir"
+          done
       # ARCHS is passed explicitly (as build_release.sh does): with the
       # runner's Xcode the run destination otherwise yields an arm64-only app.
       - run: |
@@ -72,9 +116,16 @@ jobs:
             "LIBRARY_SEARCH_PATHS=$PWD/build/opus-macos26/lib $PWD/MacClient/Generated" \
             ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
             test
+      # `test` builds only the run destination's arch (arm64), so build the
+      # universal app separately with a generic destination and check that.
       - name: Verify universal app
         run: |
           set -euo pipefail
+          xcodebuild -project MacClient/Swimble.xcodeproj -scheme Swimble \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build/ci-derived-data \
+            "LIBRARY_SEARCH_PATHS=$PWD/build/opus-macos26/lib $PWD/MacClient/Generated" \
+            build
           app="build/ci-derived-data/Build/Products/Debug/Swimble.app"
           archs="$(lipo -archs "$app/Contents/MacOS/Swimble")"
           echo "Swimble.app: $archs"
