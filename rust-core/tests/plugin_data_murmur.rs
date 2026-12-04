@@ -320,20 +320,34 @@ async fn plugin_data_between_two_clients_through_murmur() {
     // Server actions post exactly one routed result each.
     let ev_prefix =
         |req: u64| format!("ev:{SWIMBLE_EV_SERVER_ACTION_RESULT}:{}:{req}:", a_id.raw());
-    conn_a
-        .perform_server_action(
-            plugin.id,
-            101,
-            ServerAction::QueryUsers {
-                ids: vec![],
-                names: vec!["SuperUser".into()],
-            },
-        )
-        .unwrap();
-    let i = log
-        .wait_for("query result", |l| l.starts_with(&ev_prefix(101)))
-        .await;
-    let line = log.0[i].clone();
+    // Murmur rate-limits client messages (messageburst=5, messagelimit=1/s)
+    // and silently drops a throttled QueryUsers while still answering the
+    // barrier ping, which resolves the query as "no reply from server".
+    // The plugin-data traffic above can drain the bucket, so retry after it
+    // refills.
+    let mut line = String::new();
+    for attempt in 0..5u64 {
+        let req = 101 + attempt * 1000;
+        conn_a
+            .perform_server_action(
+                plugin.id,
+                req,
+                ServerAction::QueryUsers {
+                    ids: vec![],
+                    names: vec!["SuperUser".into()],
+                },
+            )
+            .unwrap();
+        let i = log
+            .wait_for("query result", |l| l.starts_with(&ev_prefix(req)))
+            .await;
+        line = log.0[i].clone();
+        if !line.contains("no reply from server") {
+            line = line.replacen(&ev_prefix(req), &ev_prefix(101), 1);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
     assert!(
         line.starts_with(&format!("{}{SWIMBLE_OK}:", ev_prefix(101))),
         "{line}"
