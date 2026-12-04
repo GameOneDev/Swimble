@@ -5,11 +5,58 @@ import Observation
 import AudioToolbox
 import CoreAudio
 import Synchronization
+import os
+
+private let audioLog = Logger(subsystem: "com.swimble.Swimble", category: "audio")
+
+/// One way of building the audio graph. `start()` tries these in order and
+/// falls back to the next when a mode fails to start or produces no audio.
+private struct AudioGraphMode: Equatable, CustomStringConvertible {
+    var voiceProcessing: Bool
+    var input: Bool
+    var routeDevices: Bool
+    var description: String {
+        "vpio=\(voiceProcessing) input=\(input) route=\(routeDevices)"
+    }
+}
+
+enum AudioEngineError: LocalizedError {
+    case invalidInputFormat(String)
+    case invalidOutputFormat(String)
+    var errorDescription: String? {
+        switch self {
+        case .invalidInputFormat(let f): return "The microphone reported an unusable audio format (\(f))."
+        case .invalidOutputFormat(let f): return "The output device reported an unusable audio format (\(f))."
+        }
+    }
+}
+
+/// Counters bumped from the CoreAudio threads so the watchdog can tell
+/// whether the graph is actually moving audio.
+final class AudioFlowCounters: Sendable {
+    let captured = Atomic<UInt64>(0)
+    let rendered = Atomic<UInt64>(0)
+    func reset() { captured.store(0, ordering: .relaxed); rendered.store(0, ordering: .relaxed) }
+}
 
 @Observable
 @MainActor
 public final class MacAudioEngine: @unchecked Sendable {
-    private let engine = AVAudioEngine()
+    @ObservationIgnored private var engine = AVAudioEngine()
+    @ObservationIgnored private var configObserver: NSObjectProtocol?
+    @ObservationIgnored private let flow = AudioFlowCounters()
+    @ObservationIgnored private var currentMode: AudioGraphMode?
+    @ObservationIgnored private var fallbackModes: [AudioGraphMode] = []
+    @ObservationIgnored private var requestingMicAccess = false
+    @ObservationIgnored private var watchdogGeneration = 0
+    @ObservationIgnored private var reportedMessages: Set<String> = []
+    /// VoiceProcessingIO failed once; don't retry it until the echo
+    /// cancellation setting changes.
+    @ObservationIgnored private var voiceProcessingFailed = false
+    /// A short explanation when audio runs in a reduced mode (shown in Settings).
+    public var statusNote: String?
+    /// Posts user-visible audio problems (wired to the chat log by MumbleStore).
+    @ObservationIgnored public var onStatusMessage: ((String) -> Void)?
     private var sourceNode: AVAudioSourceNode?
     private var testPlayers: [UUID: AVAudioPlayerNode] = [:]
     private let client: MumbleClient
@@ -175,10 +222,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         let micOverride = PluginCenter.shared.micActivationOverride
         self.pluginMicActivationOverride = micOverride
         transmitState.setActivationOverride(micOverride)
-        observeLifecycle(.AVAudioEngineConfigurationChange, center: .default, object: engine) { [weak self] in
-            guard let self, self.isRunning, !self.engine.isRunning else { return }
-            self.restartForHardwareChange()
-        }
+        observeConfigurationChanges()
         observeLifecycle(NSWorkspace.willSleepNotification, center: NSWorkspace.shared.notificationCenter) { [weak self] in self?.stopGraph() }
         observeLifecycle(NSWorkspace.didWakeNotification, center: NSWorkspace.shared.notificationCenter) { [weak self] in self?.restartForHardwareChange() }
     }
@@ -186,13 +230,38 @@ public final class MacAudioEngine: @unchecked Sendable {
         let token = center.addObserver(forName: name, object: object, queue: .main) { _ in Task { @MainActor in action() } }
         lifecycleObservers.append((center,token))
     }
+    private func observeConfigurationChanges() {
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, !self.engine.isRunning else { return }
+                audioLog.notice("Engine stopped after a configuration change; restarting")
+                self.restartForHardwareChange()
+            }
+        }
+    }
+
+    /// Replaces the AVAudioEngine. Once VoiceProcessingIO or a device change
+    /// failed on an engine, its I/O units can stay broken, so every fallback
+    /// attempt starts from a fresh engine.
+    private func rebuildEngine() {
+        engine.stop()
+        for player in testPlayers.values { player.stop() }
+        testPlayers.removeAll()
+        sourceNode = nil
+        engine = AVAudioEngine()
+        routedInput = false; routedOutput = false
+        observeConfigurationChanges()
+    }
+
     isolated deinit {
         meterTimer?.invalidate(); engine.stop()
         for (center,token) in lifecycleObservers { center.removeObserver(token) }
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
     }
 
     public func applyAudioDuckingConfig() {
-        guard isRunning, engine.inputNode.isVoiceProcessingEnabled else { return }
+        guard isRunning, currentMode?.voiceProcessing == true else { return }
         updateDuckingConfig(on: engine.inputNode)
     }
 
@@ -206,13 +275,15 @@ public final class MacAudioEngine: @unchecked Sendable {
     }
 
     public func applyVoiceProcessingConfig() {
+        // The echo cancellation setting changed: allow VPIO again.
+        voiceProcessingFailed = false
         guard isRunning else { return }
         // VoiceProcessingIO changes require rebuilding a stopped graph.
         stop()
         do {
             try start()
         } catch {
-            print("[MacAudioEngine] Audio restart failed: \(error)")
+            audioLog.error("Audio restart failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -220,93 +291,244 @@ public final class MacAudioEngine: @unchecked Sendable {
         guard !isRunning else { return }
         shouldRun = true
 
-        let inputNode = engine.inputNode
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        if micStatus == .notDetermined && !requestingMicAccess {
+            // Ask first; play back meanwhile, then restart with the mic.
+            requestingMicAccess = true
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.requestingMicAccess = false
+                    audioLog.notice("Microphone access \(granted ? "granted" : "denied", privacy: .public)")
+                    guard self.shouldRun else { return }
+                    self.stopGraph()
+                    self.shouldRun = true
+                    do { try self.start() } catch { self.lastError = error.localizedDescription }
+                }
+            }
+        }
+        let micAllowed = micStatus == .authorized
+        let wouldRoute = !selectedInputUID.isEmpty || !selectedOutputUID.isEmpty
+            || (isAirPodsAudioLockEnabled && AirPodsAudioLock.shared.isBluetooth(deviceID: CoreAudioDeviceManager.shared.selectedOutputDeviceID))
+        var modes: [AudioGraphMode] = []
+        if micAllowed {
+            if isVoiceProcessingEnabled && !voiceProcessingFailed {
+                modes.append(AudioGraphMode(voiceProcessing: true, input: true, routeDevices: true))
+            }
+            modes.append(AudioGraphMode(voiceProcessing: false, input: true, routeDevices: true))
+            if wouldRoute {
+                modes.append(AudioGraphMode(voiceProcessing: false, input: true, routeDevices: false))
+            }
+        } else if micStatus != .notDetermined {
+            audioLog.error("Microphone access is \(micStatus == .denied ? "denied" : "restricted", privacy: .public)")
+        }
+        // Last resort: playback only, so the user can at least hear others.
+        modes.append(AudioGraphMode(voiceProcessing: false, input: false, routeDevices: false))
+        try startFirstWorking(modes, micStatus: micStatus, wouldRoute: wouldRoute)
+    }
 
-        // Select the physical devices before VoiceProcessingIO constructs its
-        // private aggregate. Reassigning its default device afterwards tears
-        // down that aggregate while the engine is negotiating formats.
-        try configureDeviceRouting()
-
-        // 1. Enable Hardware Voice Processing (AEC, AGC, Voice Isolation) & Configure Ducking
-        if isVoiceProcessingEnabled {
+    /// Tries each mode on a fresh engine until one starts.
+    private func startFirstWorking(_ modes: [AudioGraphMode], micStatus: AVAuthorizationStatus, wouldRoute: Bool) throws {
+        lastError = nil
+        statusNote = nil
+        var lastFailure: Error?
+        for (index, mode) in modes.enumerated() {
+            // Always start from a fresh engine: an engine whose I/O unit had
+            // voice processing or a failed device change can stay broken.
+            rebuildEngine()
             do {
+                try startGraph(mode)
+                currentMode = mode
+                fallbackModes = Array(modes.dropFirst(index + 1))
+                describeRunningMode(mode, micStatus: micStatus, wouldRoute: wouldRoute)
+                scheduleWatchdog(micStatus: micStatus, wouldRoute: wouldRoute)
+                return
+            } catch {
+                if mode.voiceProcessing { voiceProcessingFailed = true }
+                lastFailure = error
+                audioLog.error("Audio start failed (\(mode.description, privacy: .public)): \(String(describing: error), privacy: .public)")
+            }
+        }
+        let error = lastFailure ?? AudioEngineError.invalidOutputFormat("no modes")
+        lastError = error.localizedDescription
+        report("Audio could not start on any device configuration: \(error.localizedDescription)")
+        throw error
+    }
+
+    private func describeRunningMode(_ mode: AudioGraphMode, micStatus: AVAuthorizationStatus, wouldRoute: Bool) {
+        audioLog.notice("Audio running: \(mode.description, privacy: .public) input=\(self.engine.inputNodeIfUsed(mode.input)?.auAudioUnit.deviceID ?? 0) output=\(self.engine.outputNode.auAudioUnit.deviceID) playbackFormat=\(self.engine.outputNode.inputFormat(forBus: 0).description, privacy: .public)")
+        if !mode.input {
+            if micStatus == .notDetermined {
+                statusNote = "Waiting for microphone permission."
+            } else if micStatus == .denied || micStatus == .restricted {
+                statusNote = "Microphone access is turned off for Swimble."
+                report("Swimble can't use the microphone: access is turned off in System Settings ▸ Privacy & Security ▸ Microphone. You can hear others but they can't hear you.")
+            } else {
+                statusNote = "Playback only: the microphone could not be opened."
+                report("Audio is running without the microphone, so others can't hear you. Check the selected input device.")
+            }
+        } else if !mode.routeDevices && wouldRoute {
+            statusNote = "Using the system default devices: the selected devices could not be opened."
+            report("Audio is using the system default microphone and speakers because the selected devices could not be opened.")
+        } else if !mode.voiceProcessing && isVoiceProcessingEnabled {
+            statusNote = "Echo cancellation is unavailable on this device setup, so it is turned off for now."
+            report("Echo cancellation could not start on this device setup, so audio is running without it.")
+        } else {
+            statusNote = nil
+        }
+    }
+
+    /// Posts a problem to the chat once per app session.
+    private func report(_ message: String) {
+        audioLog.notice("\(message, privacy: .public)")
+        guard reportedMessages.insert(message).inserted else { return }
+        onStatusMessage?(message)
+    }
+
+    /// A graph can start without moving any audio (for example when the I/O
+    /// unit ends up on an unusable device). Check that the output is pulling
+    /// and the microphone is delivering; otherwise fall back.
+    private func scheduleWatchdog(micStatus: AVAuthorizationStatus, wouldRoute: Bool) {
+        watchdogGeneration += 1
+        let generation = watchdogGeneration
+        flow.reset()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, self.watchdogGeneration == generation, self.isRunning, let mode = self.currentMode else { return }
+            let rendered = self.flow.rendered.load(ordering: .relaxed)
+            let captured = self.flow.captured.load(ordering: .relaxed)
+            audioLog.notice("Audio watchdog: rendered=\(rendered) captured=\(captured) (\(mode.description, privacy: .public))")
+            let outputStalled = rendered == 0
+            let inputStalled = mode.input && captured == 0
+            guard outputStalled || inputStalled else { return }
+            // Keep what works: if only the mic stalled, try other mic modes;
+            // if only playback stalled, don't give up the mic for it.
+            var remaining = self.fallbackModes
+            if inputStalled && !outputStalled { remaining.removeAll { !$0.input } }
+            if outputStalled && !inputStalled && mode.input { remaining.removeAll { !$0.input } }
+            if outputStalled && mode.voiceProcessing { self.voiceProcessingFailed = true }
+            guard !remaining.isEmpty else {
+                if inputStalled {
+                    self.statusNote = "No audio is arriving from the microphone."
+                    self.report("No audio is arriving from the microphone. Check the input device and System Settings ▸ Privacy & Security ▸ Microphone.")
+                } else {
+                    self.statusNote = "The output device is not playing audio."
+                    self.report("The audio output device is not playing anything. Try another output device.")
+                }
+                return
+            }
+            audioLog.error("Audio stalled (output=\(outputStalled) input=\(inputStalled)); trying next mode")
+            self.stopGraph()
+            self.shouldRun = true
+            // If none of the fallbacks starts, come back to the mode that ran.
+            try? self.startFirstWorking(remaining + [mode], micStatus: micStatus, wouldRoute: wouldRoute)
+        }
+    }
+
+    private func startGraph(_ mode: AudioGraphMode) throws {
+        if mode.routeDevices { try configureDeviceRouting(voiceProcessing: mode.voiceProcessing, includeInput: mode.input) }
+
+        // Touch inputNode only when the microphone is used: creating it makes
+        // the engine open an input device.
+        let inputNode: AVAudioInputNode? = mode.input ? engine.inputNode : nil
+        if let inputNode {
+            if mode.voiceProcessing {
+                // Thrown errors fall back to a graph without voice processing.
                 try inputNode.setVoiceProcessingEnabled(true)
                 updateDuckingConfig(on: inputNode)
-            } catch {
-                print("[MacAudioEngine] Notice: setVoiceProcessingEnabled error: \(error)")
-            }
-        } else {
-            do {
-                try inputNode.setVoiceProcessingEnabled(false)
-            } catch {
-                print("[MacAudioEngine] Notice: setVoiceProcessingEnabled(false) error: \(error)")
+            } else if inputNode.isVoiceProcessingEnabled {
+                try? inputNode.setVoiceProcessingEnabled(false)
             }
         }
 
-        // 3. Configure output source node pulling audio from Rust ring buffer and loopback buffer.
+        // A zero output format (no usable device) makes connect() raise an
+        // Objective-C exception, so check it before building the graph.
+        let hwOut = engine.outputNode.outputFormat(forBus: 0)
+        guard hwOut.sampleRate > 0, hwOut.channelCount > 0 else {
+            throw AudioEngineError.invalidOutputFormat(hwOut.description)
+        }
+
+        // Output source node pulling audio from the Rust ring buffer.
         // Created via nonisolated helper to avoid Swift 6 actor-isolation assertion crashes on CoreAudio threads.
         let outFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
-        let srcNode = Self.createSourceNode(endpoint: self.endpoint, format: outFormat, playbackConfig: self.playbackConfig)
+        let srcNode = Self.createSourceNode(endpoint: self.endpoint, format: outFormat, playbackConfig: self.playbackConfig, flow: flow)
         self.sourceNode = srcNode
         engine.attach(srcNode)
         engine.connect(srcNode, to: engine.mainMixerNode, format: outFormat)
-        // VoiceProcessingIO shares a sample clock for capture and playback.
-        // Negotiate its playback format explicitly instead of retaining the
-        // speaker's default rate when the microphone uses a different rate.
-        let captureFormat = inputNode.outputFormat(forBus: 0)
-        if inputNode.isVoiceProcessingEnabled {
-            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: captureFormat)
-        }
 
-        // 4. Configure input node tap for microphone audio.
-        // Created via nonisolated helper to prevent actor-isolation crashes on CoreAudio threads.
-        Self.installTap(on: inputNode) { [weak self] buffer in
-            self?.processMicBuffer(buffer)
-        }
-
-        do {
-            try engine.start()
-            self.isRunning = true
-            self.lastError = nil
-            swimble_audio_active(endpoint.handle, true)
-            meterTimer?.invalidate()
-            meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let metrics = self.client.audioMetrics()
-                    self.inputLevelDb = metrics.micDb
-                    let transmitting = metrics.transmitting
-                    if self.isTransmitting != transmitting { self.isTransmitting = transmitting; self.onTransmissionChanged?(transmitting) }
-                    self.spectrum.processMic(samples: metrics.micSamples, db: metrics.micDb)
-                    self.spectrum.processSpeaker(samples: metrics.speakerSamples)
-                }
+        var captureFormat: AVAudioFormat?
+        if let inputNode {
+            let format = inputNode.outputFormat(forBus: 0)
+            // A zero format means no usable input device; installing a tap
+            // on it raises an Objective-C exception.
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                throw AudioEngineError.invalidInputFormat(format.description)
             }
+            captureFormat = format
+        }
+
+        // VoiceProcessingIO shares one sample clock for capture and playback:
+        // play at the capture rate. Its capture side can report several
+        // channels, so the playback side is plain stereo at that rate.
+        // Without voice processing the output keeps its hardware format.
+        var playbackFormat: AVAudioFormat?
+        if mode.voiceProcessing, let captureFormat {
+            playbackFormat = AVAudioFormat(standardFormatWithSampleRate: captureFormat.sampleRate, channels: 2)
+        }
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: playbackFormat)
+
+        // Microphone tap.
+        // Created via nonisolated helper to prevent actor-isolation crashes on CoreAudio threads.
+        if let inputNode {
+            Self.installTap(on: inputNode) { [weak self] buffer in
+                self?.processMicBuffer(buffer)
+            }
+        }
+
+        audioLog.notice("Starting audio (\(mode.description, privacy: .public)) capture=\(captureFormat?.description ?? "none", privacy: .public) playback=\(self.engine.outputNode.inputFormat(forBus: 0).description, privacy: .public)")
+        do {
+            engine.prepare()
+            try engine.start()
         } catch {
-            print("[MacAudioEngine] Start failed: \(error); capture=\(captureFormat), playback=\(engine.outputNode.inputFormat(forBus: 0))")
-            // Clean up graph on failure so future start() attempts succeed cleanly
-            inputNode.removeTap(onBus: 0)
+            inputNode?.removeTap(onBus: 0)
             engine.disconnectNodeOutput(srcNode)
             engine.detach(srcNode)
             self.sourceNode = nil
             throw error
         }
+        self.isRunning = true
+        swimble_audio_active(endpoint.handle, true)
+        meterTimer?.invalidate()
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let metrics = self.client.audioMetrics()
+                self.inputLevelDb = metrics.micDb
+                let transmitting = metrics.transmitting
+                if self.isTransmitting != transmitting { self.isTransmitting = transmitting; self.onTransmissionChanged?(transmitting) }
+                self.spectrum.processMic(samples: metrics.micSamples, db: metrics.micDb)
+                self.spectrum.processSpeaker(samples: metrics.speakerSamples)
+            }
+        }
     }
 
-    public func stop() { shouldRun = false; stopGraph() }
+    public func stop() { shouldRun = false; statusNote = nil; stopGraph() }
     private func stopGraph() {
         meterTimer?.invalidate(); meterTimer = nil
+        watchdogGeneration += 1
         guard isRunning else { swimble_audio_active(endpoint.handle, false); return }
         engine.stop()
         swimble_audio_active(endpoint.handle, false)
         for player in testPlayers.values { player.stop(); engine.detach(player) }
         testPlayers.removeAll()
 
-        engine.inputNode.removeTap(onBus: 0)
+        if currentMode?.input == true { engine.inputNode.removeTap(onBus: 0) }
         if let srcNode = sourceNode {
             engine.disconnectNodeOutput(srcNode)
             engine.detach(srcNode)
             self.sourceNode = nil
         }
+        currentMode = nil
         self.transmitState.reset()
         self.isRunning = false
         if self.isTransmitting {
@@ -366,33 +588,86 @@ public final class MacAudioEngine: @unchecked Sendable {
         } catch { lastError = error.localizedDescription }
     }
 
-    private func configureDeviceRouting() throws {
+    private func configureDeviceRouting(voiceProcessing: Bool, includeInput: Bool) throws {
         let manager = CoreAudioDeviceManager.shared
         manager.refreshDevices()
         let input = manager.inputDevices.first { $0.uid == selectedInputUID || $0.name == selectedInputUID }
         let output = manager.outputDevices.first { $0.uid == selectedOutputUID || $0.name == selectedOutputUID }
         var inputID = input?.id ?? manager.selectedInputDeviceID
         let outputID = output?.id ?? manager.selectedOutputDeviceID
-        let protectBluetooth = selectedInputUID.isEmpty && isAirPodsAudioLockEnabled && AirPodsAudioLock.shared.isBluetooth(deviceID: outputID)
+        let protectBluetooth = includeInput && selectedInputUID.isEmpty && isAirPodsAudioLockEnabled && AirPodsAudioLock.shared.isBluetooth(deviceID: outputID)
         if protectBluetooth, let builtIn = AirPodsAudioLock.shared.findBuiltInMicrophone() { inputID = builtIn }
-        // Leave untouched defaults to AVAudioEngine. Explicit selection uses
-        // AUAudioUnit's device API rather than a property on its v2 wrapper.
-        if input != nil || protectBluetooth || routedInput {
-            let unit = engine.inputNode.auAudioUnit
-            if inputID != 0 && unit.deviceID != inputID { try unit.setDeviceID(inputID) }
-            routedInput = input != nil || protectBluetooth
+        var routeInput = includeInput && (input != nil || protectBluetooth || routedInput)
+        var routeOutput = output != nil || routedOutput
+
+        // Only hand the I/O unit a device that is present, alive and has the
+        // needed direction; anything else leaves the unit with no device.
+        func usable(_ id: AudioDeviceID, needsInput: Bool, needsOutput: Bool) -> Bool {
+            guard id != 0, Self.deviceIsAlive(id) else { return false }
+            if needsInput && !manager.inputDevices.contains(where: { $0.id == id }) { return false }
+            if needsOutput && !manager.outputDevices.contains(where: { $0.id == id }) { return false }
+            return true
         }
-        if output != nil || routedOutput {
-            let unit = engine.outputNode.auAudioUnit
-            if outputID != 0 && unit.deviceID != outputID { try unit.setDeviceID(outputID) }
-            routedOutput = output != nil
+
+        // Without voice processing, AVAudioEngine drives capture and playback
+        // through ONE AUHAL unit. That unit can only use a device that has
+        // both input and output (setting a microphone-only or speaker-only
+        // device leaves it with none, and both directions go silent). So
+        // here a device is routed only when it serves both directions;
+        // otherwise the system defaults stay in place.
+        let sharedUnit = includeInput && !voiceProcessing && engine.inputNode.auAudioUnit === engine.outputNode.auAudioUnit
+        if sharedUnit && (routeInput || routeOutput) {
+            let target = routeInput ? inputID : outputID
+            let sameDevice = !(routeInput && routeOutput) || inputID == outputID
+            if sameDevice && usable(target, needsInput: true, needsOutput: true) {
+                let unit = engine.inputNode.auAudioUnit
+                if unit.deviceID != target { try unit.setDeviceID(target) }
+                routedInput = routeInput; routedOutput = routeOutput
+            } else {
+                audioLog.notice("Shared I/O unit: not routing to input=\(inputID) output=\(outputID); using system defaults")
+                routeInput = false; routeOutput = false
+            }
+        } else {
+            if routeInput {
+                if usable(inputID, needsInput: true, needsOutput: false) {
+                    let unit = engine.inputNode.auAudioUnit
+                    if unit.deviceID != inputID { try unit.setDeviceID(inputID) }
+                    routedInput = input != nil || protectBluetooth
+                } else {
+                    audioLog.error("Input device \(inputID) is not usable; keeping the default")
+                    routeInput = false
+                }
+            }
+            if routeOutput {
+                if usable(outputID, needsInput: false, needsOutput: true) {
+                    let unit = engine.outputNode.auAudioUnit
+                    if unit.deviceID != outputID { try unit.setDeviceID(outputID) }
+                    routedOutput = output != nil
+                } else {
+                    audioLog.error("Output device \(outputID) is not usable; keeping the default")
+                    routeOutput = false
+                }
+            }
         }
+        audioLog.notice("Routing: selected input=\(self.selectedInputUID, privacy: .public) output=\(self.selectedOutputUID, privacy: .public) -> inputID=\(routeInput ? inputID : 0) outputID=\(routeOutput ? outputID : 0) bluetoothLock=\(protectBluetooth) sharedUnit=\(sharedUnit)")
+    }
+
+    nonisolated private static func deviceIsAlive(_ id: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &alive) == noErr && alive != 0
     }
 
     // MARK: - Nonisolated CoreAudio Helpers (Swift 6 Thread-Safety)
 
-    nonisolated private static func createSourceNode(endpoint: NativeAudioEndpoint, format: AVAudioFormat, playbackConfig: AudioPlaybackConfig) -> AVAudioSourceNode {
+    nonisolated private static func createSourceNode(endpoint: NativeAudioEndpoint, format: AVAudioFormat, playbackConfig: AudioPlaybackConfig, flow: AudioFlowCounters) -> AVAudioSourceNode {
         AVAudioSourceNode(format: format) { _, _, frameCount, list -> OSStatus in
+            flow.rendered.add(1, ordering: .relaxed)
             let buffers = UnsafeMutableAudioBufferListPointer(list)
             guard buffers.count >= 2,
                   let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
@@ -412,6 +687,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         guard let channelData = buffer.floatChannelData else { return }
         let frameCount = Int(buffer.frameLength)
         guard frameCount > 0 else { return }
+        flow.captured.add(1, ordering: .relaxed)
 
         let samplesPtr = channelData[0]
         var sumSquares: Float = 0.0
@@ -507,4 +783,10 @@ final class NativeAudioEndpoint: @unchecked Sendable {
     let handle: UInt64
     init(client: MumbleClient) { handle = client.audioPortHandle() }
     deinit { swimble_audio_release(handle) }
+}
+
+private extension AVAudioEngine {
+    /// The input node, only when the graph uses it (reading `inputNode`
+    /// creates it and opens an input device).
+    func inputNodeIfUsed(_ used: Bool) -> AVAudioInputNode? { used ? inputNode : nil }
 }

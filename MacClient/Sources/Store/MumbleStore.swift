@@ -295,6 +295,9 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         // 3. Initialize Audio Engine & Global PTT
         let audioEngine = MacAudioEngine(client: client)
         self.audioEngine = audioEngine
+        audioEngine.onStatusMessage = { [weak self] message in
+            self?.logSystemMessage(message, icon: "exclamationmark.triangle.fill")
+        }
         audioEngine.onTransmissionChanged = { [weak self] transmitting in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
