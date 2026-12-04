@@ -18,8 +18,13 @@ private struct AudioGraphMode: Equatable, CustomStringConvertible {
     /// Read the mic with an AVAudioSinkNode (every I/O cycle, a few ms)
     /// instead of a tap (macOS delivers taps in >= 100 ms buffers).
     var sinkCapture: Bool = false
+    /// Echo cancellation without VPIO playback: a separate VoiceProcessingIO
+    /// unit captures the mic while the engine plays stereo with no voice
+    /// processing (the pattern Mumble and Chrome use).
+    var splitCapture: Bool = false
     var description: String {
-        "vpio=\(voiceProcessing) input=\(input) route=\(routeDevices) capture=\(input ? (sinkCapture ? "sink" : "tap") : "none")"
+        let capture = !input ? "none" : splitCapture ? "vpio-unit" : sinkCapture ? "sink" : "tap"
+        return "vpio=\(voiceProcessing) input=\(input) route=\(routeDevices) capture=\(capture)"
     }
 }
 
@@ -125,6 +130,12 @@ public final class MacAudioEngine: @unchecked Sendable {
     @ObservationIgnored private var sinkCaptureFailed = false
     @ObservationIgnored private var sinkNode: AVAudioSinkNode?
     @ObservationIgnored private var micProcessor: MicProcessor!
+    /// Mic capture through Apple's echo canceller, separate from playback.
+    @ObservationIgnored private var captureUnit: VoiceCaptureUnit!
+    /// The separate echo-cancelling capture unit failed once; use the
+    /// in-engine VPIO modes until the settings or devices change.
+    @ObservationIgnored private var splitCaptureFailed = false
+    @ObservationIgnored private var deviceListener: AudioObjectPropertyListenerBlock?
     /// A short explanation when audio runs in a reduced mode (shown in Settings).
     public var statusNote: String?
     /// Posts user-visible audio problems (wired to the chat log by MumbleStore).
@@ -150,6 +161,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         guard selectedInputUID != input || selectedOutputUID != output else { return }
         selectedInputUID = input; selectedOutputUID = output
         sinkCaptureFailed = false
+        splitCaptureFailed = false
         if isRunning { restartForHardwareChange() }
     }
     public func restartForHardwareChange() {
@@ -292,6 +304,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         }
 
         micProcessor = MicProcessor(endpoint: endpoint, transmitState: transmitState, captureConfig: captureConfig, flow: flow)
+        captureUnit = VoiceCaptureUnit(processor: micProcessor)
         configureFromSettings(state: SettingsState.shared)
         let micOverride = PluginCenter.shared.micActivationOverride
         self.pluginMicActivationOverride = micOverride
@@ -319,6 +332,8 @@ public final class MacAudioEngine: @unchecked Sendable {
     /// failed on an engine, its I/O units can stay broken, so every fallback
     /// attempt starts from a fresh engine.
     private func rebuildEngine() {
+        captureUnit.stop()
+        stopDeviceListener()
         engine.stop()
         for player in testPlayers.values { player.stop() }
         testPlayers.removeAll()
@@ -330,14 +345,18 @@ public final class MacAudioEngine: @unchecked Sendable {
     }
 
     isolated deinit {
-        meterTimer?.invalidate(); engine.stop()
+        meterTimer?.invalidate(); captureUnit?.stop(); stopDeviceListener(); engine.stop()
         for (center,token) in lifecycleObservers { center.removeObserver(token) }
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
     }
 
     public func applyAudioDuckingConfig() {
-        guard isRunning, currentMode?.voiceProcessing == true else { return }
-        updateDuckingConfig(on: engine.inputNode)
+        guard isRunning, let mode = currentMode, mode.voiceProcessing else { return }
+        if mode.splitCapture {
+            captureUnit.setDucking(duckOthers: isAudioDuckingEnabled)
+        } else {
+            updateDuckingConfig(on: engine.inputNode)
+        }
     }
 
     private func updateDuckingConfig(on node: AVAudioInputNode) {
@@ -353,6 +372,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         // The echo cancellation setting changed: allow VPIO again.
         voiceProcessingFailed = false
         sinkCaptureFailed = false
+        splitCaptureFailed = false
         guard isRunning else { return }
         // VoiceProcessingIO changes require rebuilding a stopped graph.
         stop()
@@ -389,6 +409,11 @@ public final class MacAudioEngine: @unchecked Sendable {
         var modes: [AudioGraphMode] = []
         if micAllowed {
             if isVoiceProcessingEnabled && !voiceProcessingFailed {
+                // Preferred: echo-cancelled mic on its own unit, stereo
+                // playback untouched. In-engine VPIO (mono playback) next.
+                if !splitCaptureFailed {
+                    modes.append(AudioGraphMode(voiceProcessing: true, input: true, routeDevices: true, splitCapture: true))
+                }
                 modes.append(AudioGraphMode(voiceProcessing: true, input: true, routeDevices: true))
             }
             modes.append(AudioGraphMode(voiceProcessing: false, input: true, routeDevices: true))
@@ -400,6 +425,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         }
         // Each mic mode first with the low-latency sink node, then with a tap.
         modes = modes.flatMap { mode -> [AudioGraphMode] in
+            if mode.splitCapture { return [mode] }
             var sink = mode; sink.sinkCapture = true
             return sinkCaptureFailed ? [mode] : [sink, mode]
         }
@@ -415,6 +441,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         var lastFailure: Error?
         for (index, mode) in modes.enumerated() {
             if mode.voiceProcessing && voiceProcessingFailed { continue }
+            if mode.splitCapture && splitCaptureFailed { continue }
             // Always start from a fresh engine: an engine whose I/O unit had
             // voice processing or a failed device change can stay broken.
             rebuildEngine()
@@ -428,7 +455,11 @@ public final class MacAudioEngine: @unchecked Sendable {
             } catch {
                 // A sink-mode failure may be the sink's fault; the tap
                 // variant of the same mode decides about voice processing.
-                if mode.voiceProcessing && !mode.sinkCapture { voiceProcessingFailed = true }
+                if mode.splitCapture {
+                    splitCaptureFailed = true
+                } else if mode.voiceProcessing && !mode.sinkCapture {
+                    voiceProcessingFailed = true
+                }
                 lastFailure = error
                 audioLog.error("Audio start failed (\(mode.description, privacy: .public)): \(String(describing: error), privacy: .public)")
             }
@@ -440,7 +471,8 @@ public final class MacAudioEngine: @unchecked Sendable {
     }
 
     private func describeRunningMode(_ mode: AudioGraphMode, micStatus: AVAuthorizationStatus, wouldRoute: Bool) {
-        audioLog.notice("Audio running: \(mode.description, privacy: .public) input=\(self.engine.inputNodeIfUsed(mode.input)?.auAudioUnit.deviceID ?? 0) output=\(self.engine.outputNode.auAudioUnit.deviceID) playbackFormat=\(self.engine.outputNode.inputFormat(forBus: 0).description, privacy: .public)")
+        let inputDevice = mode.splitCapture ? captureUnit.inputDevice : (engine.inputNodeIfUsed(mode.input)?.auAudioUnit.deviceID ?? 0)
+        audioLog.notice("Audio running: \(mode.description, privacy: .public) input=\(inputDevice) output=\(self.engine.outputNode.auAudioUnit.deviceID) playbackFormat=\(self.engine.outputNode.inputFormat(forBus: 0).description, privacy: .public)")
         if !mode.input {
             if micStatus == .notDetermined {
                 statusNote = "Waiting for microphone permission."
@@ -457,6 +489,8 @@ public final class MacAudioEngine: @unchecked Sendable {
         } else if !mode.voiceProcessing && isVoiceProcessingEnabled {
             statusNote = "Echo cancellation is unavailable on this device setup, so it is turned off for now."
             report("Echo cancellation could not start on this device setup, so audio is running without it.")
+        } else if mode.voiceProcessing && !mode.splitCapture {
+            statusNote = "Echo cancellation is on, so playback is mono on this device setup."
         } else {
             statusNote = nil
         }
@@ -490,7 +524,10 @@ public final class MacAudioEngine: @unchecked Sendable {
             var remaining = self.fallbackModes
             if inputStalled && !outputStalled { remaining.removeAll { !$0.input } }
             if outputStalled && !inputStalled && mode.input { remaining.removeAll { !$0.input } }
-            if outputStalled && mode.voiceProcessing { self.voiceProcessingFailed = true }
+            // In split mode playback has no voice processing: an output
+            // stall is not VPIO's fault, a mic stall is the capture unit's.
+            if outputStalled && mode.voiceProcessing && !mode.splitCapture { self.voiceProcessingFailed = true }
+            if inputStalled && mode.splitCapture { self.splitCaptureFailed = true }
             if inputStalled && !outputStalled && mode.sinkCapture && !self.sinkCaptureFailed {
                 // Same setup with a tap next; keep using taps afterwards.
                 self.sinkCaptureFailed = true
@@ -500,6 +537,7 @@ public final class MacAudioEngine: @unchecked Sendable {
             }
             if self.voiceProcessingFailed { remaining.removeAll { $0.voiceProcessing } }
             if self.sinkCaptureFailed { remaining.removeAll { $0.sinkCapture } }
+            if self.splitCaptureFailed { remaining.removeAll { $0.splitCapture } }
             guard !remaining.isEmpty else {
                 if inputStalled {
                     self.statusNote = "No audio is arriving from the microphone."
@@ -519,13 +557,17 @@ public final class MacAudioEngine: @unchecked Sendable {
     }
 
     private func startGraph(_ mode: AudioGraphMode) throws {
-        if mode.routeDevices { try configureDeviceRouting(voiceProcessing: mode.voiceProcessing, includeInput: mode.input) }
+        // In split mode the engine only plays (no voice processing, stereo);
+        // the microphone goes through `captureUnit`.
+        let engineInput = mode.input && !mode.splitCapture
+        let engineVoiceProcessing = mode.voiceProcessing && !mode.splitCapture
+        if mode.routeDevices { try configureDeviceRouting(voiceProcessing: engineVoiceProcessing, includeInput: engineInput) }
 
         // Touch inputNode only when the microphone is used: creating it makes
         // the engine open an input device.
-        let inputNode: AVAudioInputNode? = mode.input ? engine.inputNode : nil
+        let inputNode: AVAudioInputNode? = engineInput ? engine.inputNode : nil
         if let inputNode {
-            if mode.voiceProcessing {
+            if engineVoiceProcessing {
                 // Thrown errors fall back to a graph without voice processing.
                 try inputNode.setVoiceProcessingEnabled(true)
                 updateDuckingConfig(on: inputNode)
@@ -566,7 +608,7 @@ public final class MacAudioEngine: @unchecked Sendable {
         // channels, so the playback side is plain stereo at that rate.
         // Without voice processing the output keeps its hardware format.
         var playbackFormat: AVAudioFormat?
-        if mode.voiceProcessing, let captureFormat {
+        if engineVoiceProcessing, let captureFormat {
             playbackFormat = AVAudioFormat(standardFormatWithSampleRate: captureFormat.sampleRate, channels: 2)
         }
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: playbackFormat)
@@ -587,11 +629,9 @@ public final class MacAudioEngine: @unchecked Sendable {
             }
         }
 
-        audioLog.notice("Starting audio (\(mode.description, privacy: .public)) capture=\(captureFormat?.description ?? "none", privacy: .public) playback=\(self.engine.outputNode.inputFormat(forBus: 0).description, privacy: .public)")
-        do {
-            engine.prepare()
-            try engine.start()
-        } catch {
+        let captureDescription = mode.splitCapture ? "voice-processing unit, \(Int(VoiceCaptureUnit.sampleRate)) Hz mono" : (captureFormat?.description ?? "none")
+        audioLog.notice("Starting audio (\(mode.description, privacy: .public)) capture=\(captureDescription, privacy: .public) playback=\(self.engine.outputNode.inputFormat(forBus: 0).description, privacy: .public)")
+        func teardown() {
             if let micSink {
                 engine.disconnectNodeInput(micSink)
                 engine.detach(micSink)
@@ -602,7 +642,29 @@ public final class MacAudioEngine: @unchecked Sendable {
             engine.disconnectNodeOutput(srcNode)
             engine.detach(srcNode)
             self.sourceNode = nil
+        }
+        do {
+            engine.prepare()
+            try engine.start()
+        } catch {
+            teardown()
             throw error
+        }
+        if mode.splitCapture {
+            // The capture unit's echo reference is the device the engine
+            // actually plays on, so start it after the engine.
+            let outputID = engine.outputNode.auAudioUnit.deviceID
+            do {
+                guard let inputID = resolvedCaptureDevice(outputID: outputID) else {
+                    throw AudioEngineError.invalidInputFormat("no usable microphone")
+                }
+                try captureUnit.start(inputDevice: inputID, outputDevice: outputID, duckOthers: isAudioDuckingEnabled)
+            } catch {
+                engine.stop()
+                teardown()
+                throw error
+            }
+            startDeviceListener()
         }
         self.isRunning = true
         swimble_audio_active(endpoint.handle, true)
@@ -624,6 +686,8 @@ public final class MacAudioEngine: @unchecked Sendable {
     private func stopGraph() {
         meterTimer?.invalidate(); meterTimer = nil
         watchdogGeneration += 1
+        captureUnit.stop()
+        stopDeviceListener()
         guard isRunning else { swimble_audio_active(endpoint.handle, false); return }
         engine.stop()
         swimble_audio_active(endpoint.handle, false)
@@ -634,7 +698,7 @@ public final class MacAudioEngine: @unchecked Sendable {
             engine.disconnectNodeInput(sink)
             engine.detach(sink)
             sinkNode = nil
-        } else if currentMode?.input == true {
+        } else if let mode = currentMode, mode.input, !mode.splitCapture {
             engine.inputNode.removeTap(onBus: 0)
         }
         if let srcNode = sourceNode {
@@ -764,6 +828,73 @@ public final class MacAudioEngine: @unchecked Sendable {
             }
         }
         audioLog.notice("Routing: selected input=\(self.selectedInputUID, privacy: .public) output=\(self.selectedOutputUID, privacy: .public) -> inputID=\(routeInput ? inputID : 0) outputID=\(routeOutput ? outputID : 0) bluetoothLock=\(protectBluetooth) sharedUnit=\(sharedUnit)")
+    }
+
+    /// The microphone for split capture: the selected one, else the system
+    /// default (or the built-in mic when the Bluetooth lock applies to
+    /// `outputID`). Nil when it is gone or has no input.
+    private func resolvedCaptureDevice(outputID: AudioDeviceID) -> AudioDeviceID? {
+        let manager = CoreAudioDeviceManager.shared
+        manager.refreshDevices()
+        let selected = manager.inputDevices.first { $0.uid == selectedInputUID || $0.name == selectedInputUID }
+        var id = selected?.id ?? manager.selectedInputDeviceID
+        if selected == nil && isAirPodsAudioLockEnabled && AirPodsAudioLock.shared.isBluetooth(deviceID: outputID),
+           let builtIn = AirPodsAudioLock.shared.findBuiltInMicrophone() {
+            id = builtIn
+        }
+        if id == 0 || !Self.deviceIsAlive(id) || !manager.inputDevices.contains(where: { $0.id == id }) {
+            // The selection is gone: fall back to the default microphone.
+            id = manager.selectedInputDeviceID
+            guard id != 0, Self.deviceIsAlive(id) else { return nil }
+        }
+        return id
+    }
+
+    private static let watchedHardwareProperties = [
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioHardwarePropertyDevices,
+    ]
+
+    /// The capture unit is pinned to device IDs; follow default-device
+    /// changes and unplugged devices while split capture runs.
+    private func startDeviceListener() {
+        guard deviceListener == nil else { return }
+        let block = Self.makeDeviceListener { [weak self] in
+            Task { @MainActor [weak self] in
+                // Let the engine's own output pick up the change first.
+                try? await Task.sleep(for: .milliseconds(300))
+                self?.splitCaptureDevicesChanged()
+            }
+        }
+        for selector in Self.watchedHardwareProperties {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
+        }
+        deviceListener = block
+    }
+
+    private func stopDeviceListener() {
+        guard let block = deviceListener else { return }
+        for selector in Self.watchedHardwareProperties {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
+        }
+        deviceListener = nil
+    }
+
+    private func splitCaptureDevicesChanged() {
+        guard isRunning, !restarting, currentMode?.splitCapture == true else { return }
+        let outputID = engine.outputNode.auAudioUnit.deviceID
+        let inputID = resolvedCaptureDevice(outputID: outputID)
+        let alive = Self.deviceIsAlive(captureUnit.inputDevice) && Self.deviceIsAlive(captureUnit.outputDevice)
+        guard !alive || outputID != captureUnit.outputDevice || inputID != captureUnit.inputDevice else { return }
+        audioLog.notice("Audio devices changed (mic \(inputID ?? 0), speaker \(outputID)); restarting echo-cancelled capture")
+        restartForHardwareChange()
+    }
+
+    nonisolated private static func makeDeviceListener(_ handler: @escaping @Sendable () -> Void) -> AudioObjectPropertyListenerBlock {
+        { _, _ in handler() }
     }
 
     nonisolated private static func deviceIsAlive(_ id: AudioDeviceID) -> Bool {
