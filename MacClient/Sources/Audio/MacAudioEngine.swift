@@ -136,6 +136,8 @@ public final class MacAudioEngine: @unchecked Sendable {
     /// in-engine VPIO modes until the settings or devices change.
     @ObservationIgnored private var splitCaptureFailed = false
     @ObservationIgnored private var deviceListener: AudioObjectPropertyListenerBlock?
+    /// When the split capture unit last started (to spot a restart loop).
+    @ObservationIgnored private var splitStartedAt: CFTimeInterval = 0
     /// A short explanation when audio runs in a reduced mode (shown in Settings).
     public var statusNote: String?
     /// Posts user-visible audio problems (wired to the chat log by MumbleStore).
@@ -164,8 +166,11 @@ public final class MacAudioEngine: @unchecked Sendable {
         splitCaptureFailed = false
         if isRunning { restartForHardwareChange() }
     }
-    public func restartForHardwareChange() {
+    /// `resetFailures`: the hardware changed, so give the separate
+    /// echo-cancelling capture another try.
+    public func restartForHardwareChange(resetFailures: Bool = true) {
         guard shouldRun, !restarting else { return }
+        if resetFailures { splitCaptureFailed = false }
         restarting = true; stopGraph()
         do { try start() } catch { lastError = error.localizedDescription }
         restarting = false
@@ -322,6 +327,15 @@ public final class MacAudioEngine: @unchecked Sendable {
         configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning, !self.engine.isRunning else { return }
+                // Opening the capture unit can itself reconfigure the output
+                // device and stop the engine; restarting would repeat that
+                // forever, so use the in-engine VPIO modes instead.
+                if self.currentMode?.splitCapture == true && CACurrentMediaTime() - self.splitStartedAt < 2 {
+                    self.splitCaptureFailed = true
+                    audioLog.notice("Engine reconfigured right after echo-cancelled capture started; using in-engine voice processing")
+                    self.restartForHardwareChange(resetFailures: false)
+                    return
+                }
                 audioLog.notice("Engine stopped after a configuration change; restarting")
                 self.restartForHardwareChange()
             }
@@ -456,7 +470,9 @@ public final class MacAudioEngine: @unchecked Sendable {
                 // A sink-mode failure may be the sink's fault; the tap
                 // variant of the same mode decides about voice processing.
                 if mode.splitCapture {
-                    splitCaptureFailed = true
+                    // Only the capture unit's own failure rules split mode
+                    // out; an engine or missing-mic error is not its fault.
+                    if error is VoiceCaptureError { splitCaptureFailed = true }
                 } else if mode.voiceProcessing && !mode.sinkCapture {
                     voiceProcessingFailed = true
                 }
@@ -664,6 +680,7 @@ public final class MacAudioEngine: @unchecked Sendable {
                 teardown()
                 throw error
             }
+            splitStartedAt = CACurrentMediaTime()
             startDeviceListener()
         }
         self.isRunning = true
