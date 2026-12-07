@@ -169,7 +169,7 @@ final class VoiceCaptureUnit: @unchecked Sendable {
     func setDucking(duckOthers: Bool) {
         guard let unit else { return }
         var config = AUVoiceIOOtherAudioDuckingConfiguration(
-            mEnableAdvancedDucking: duckOthers,
+            mEnableAdvancedDucking: DarwinBoolean(duckOthers),
             mDuckingLevel: duckOthers ? .default : .min
         )
         let status = AudioUnitSetProperty(
