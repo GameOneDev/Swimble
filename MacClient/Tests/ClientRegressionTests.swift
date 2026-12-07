@@ -110,6 +110,8 @@ private final class AudioTestEvents: MumbleEventHandler, @unchecked Sendable {
     func onConnectionError(kind: ConnectionErrorKind, message: String) {}
     func onCommandFailed(command: String, reason: String) {}
     func onUserTextureChanged(sessionId: UInt32) {}
+    func onUserCommentChanged(sessionId: UInt32) {}
+    func onChannelDescriptionChanged(channelId: UInt32) {}
 }
 
 final class AudioHardwareRegressionTests: XCTestCase {

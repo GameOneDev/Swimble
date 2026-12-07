@@ -673,7 +673,6 @@ impl MumbleClient {
             });
 
             // TLS Reader loop
-            let cmd_tx_blob = cmd_tx.clone();
             let mut ended_failed = false;
             let mut handshake_done = false;
             let handshake_deadline = tokio::time::sleep(handshake_timeout);
@@ -779,13 +778,14 @@ impl MumbleClient {
                             }
                             TYPE_CHANNEL_STATE => {
                                 if let Ok(cstate) = proto::ChannelState::decode(&packet.payload[..]) {
-                                    let (ch_event_msg, channels, host_events) = {
+                                    let (ch_event_msg, channels, host_events, description_arrived) = {
                                         let mut state = state_arc.write().unwrap();
+                                        let before = cstate.channel_id.and_then(|cid| state.channels.get(&cid).cloned());
                                         let is_new = cstate.channel_id.map(|cid| !state.channels.contains_key(&cid)).unwrap_or(false);
                                         let prev_name = cstate.channel_id.and_then(|cid| state.channels.get(&cid).map(|c| c.name.clone()));
                                         let prev = cstate.channel_id.filter(|_| crate::plugin_host::has_plugins()).and_then(|cid| state.channels.get(&cid).cloned()
                                             .map(|c| (c, state.channel_blobs.get(&cid).cloned().unwrap_or_default())));
-                                        state.update_channel(cstate.clone());
+                                        let description = state.update_channel(cstate.clone());
                                         let host_events = match (hc_task.id().filter(|_| crate::plugin_host::has_plugins()), cstate.channel_id) {
                                             (Some(conn), Some(cid)) => match state.channels.get(&cid) {
                                                 Some(now) => {
@@ -817,7 +817,10 @@ impl MumbleClient {
                                         } else {
                                             None
                                         };
-                                        (msg, state.is_synced.then(|| state.channels_list()), host_events)
+                                        // A description blob reply only fills the cache: no list resend.
+                                        let changed = before.as_ref() != cstate.channel_id.and_then(|cid| state.channels.get(&cid));
+                                        let arrived = (state.is_synced && description.content_changed).then_some(cstate.channel_id).flatten();
+                                        (msg, (state.is_synced && changed).then(|| state.channels_list()), host_events, arrived)
                                     };
                                     hc_task.refresh_if_synced();
                                     hc_task.post_all(host_events);
@@ -841,17 +844,10 @@ impl MumbleClient {
                                         handler_arc.on_channels_updated(channels);
                                     }
 
-                                    // If description was not sent inline but hash was provided, request the full blob
-                                    if cstate.description.is_none() {
-                                        if let (Some(cid), Some(ref hash)) = (cstate.channel_id, &cstate.description_hash) {
-                                            if !hash.is_empty() {
-                                                let req = proto::RequestBlob {
-                                                    channel_description: vec![cid],
-                                                    ..Default::default()
-                                                };
-                                                let _ = cmd_tx_blob.try_send(OutgoingCommand::Proto(TYPE_REQUEST_BLOB, req.encode_to_vec()));
-                                            }
-                                        }
+                                    // Descriptions are not requested here: like Mumble, only when
+                                    // shown (`MumbleClient::channel_description`).
+                                    if let Some(cid) = description_arrived {
+                                        handler_arc.on_channel_description_changed(cid);
                                     }
                                 }
                             }
@@ -894,29 +890,15 @@ impl MumbleClient {
                             }
                             TYPE_USER_STATE => {
                                 if let Ok(ustate) = proto::UserState::decode(&packet.payload[..]) {
-                                    // If a comment was not sent inline but its hash was, request the full blob
-                                    // (decided up front so `ustate` can be moved into the state below).
-                                    // Avatars are not fetched here: like Mumble, only when shown
-                                    // (`MumbleClient::user_texture`).
-                                    let wants_blob = |inline: bool, hash: &Option<Vec<u8>>| !inline && hash.as_ref().is_some_and(|h| !h.is_empty());
-                                    let req_comments: Vec<u32> = ustate.session.filter(|_| wants_blob(ustate.comment.is_some(), &ustate.comment_hash)).into_iter().collect();
-                                    let (user_event_msg, users, host_events, texture_arrived) = {
+                                    // Comment and avatar blobs are not requested here: like Mumble, only
+                                    // when shown (`MumbleClient::user_comment` / `user_texture`).
+                                    let (user_event_msg, users, host_events, blobs_arrived) = {
                                         let mut state = state_arc.write().unwrap();
                                         let my_session = state.my_session;
                                         let session = ustate.session.unwrap_or(0);
-                                        // Light copy for the diff: the comment and avatar bytes are compared
-                                        // here instead of being cloned.
-                                        let prev = state.users.get(&session).map(|u| {
-                                            let replaced = |old: Option<&[u8]>, new: Option<&[u8]>| {
-                                                new.is_some_and(|n| old != Some(n).filter(|n| !n.is_empty()))
-                                            };
-                                            // The avatar part is filled in after the update.
-                                            let blob_changes = (
-                                                replaced(u.comment.as_deref().map(str::as_bytes), ustate.comment.as_deref().map(str::as_bytes)),
-                                                false,
-                                            );
-                                            (light_user(u), blob_changes)
-                                        });
+                                        // Copy for the diff (comment and avatar content live in the blob cache).
+                                        // The blob changes are filled in after the update.
+                                        let prev = state.users.get(&session).map(|u| (u.clone(), (false, false)));
                                         let prev_user = prev.as_ref().map(|(u, _)| u);
                                         let prev_blobs = if crate::plugin_host::has_plugins() {
                                             state.user_blobs.get(&session).cloned().unwrap_or_default()
@@ -1008,15 +990,6 @@ impl MumbleClient {
                                                     }
                                                 }
 
-                                                // Comment
-                                                if msg.is_none() && ustate.comment.is_some() && ustate.comment.as_deref() != state.users.get(&session).and_then(|u| u.comment.as_deref()) {
-                                                    if Some(session) == my_session {
-                                                        msg = Some("You changed comment.".to_string());
-                                                    } else {
-                                                        msg = Some(format!("{} changed comment.", target_name));
-                                                    }
-                                                }
-
                                             } else if !target_name.is_empty() {
                                                 // New user connected
                                                 if Some(session) != my_session {
@@ -1025,21 +998,22 @@ impl MumbleClient {
                                             }
                                         }
 
-                                        let avatar = state.update_user(ustate);
-                                        // Avatar: only a new or removed avatar counts, not the
-                                        // bytes of a known one arriving after `RequestBlob`.
-                                        if msg.is_none() && is_synced && prev.is_some() && avatar.changed {
-                                            if Some(session) == my_session {
-                                                msg = Some("You changed avatar.".to_string());
-                                            } else {
-                                                msg = Some(format!("{} changed avatar.", target_name));
+                                        let blobs = state.update_user(ustate);
+                                        // Comment/avatar: only a new or removed one counts, not the
+                                        // content of a known one arriving after `RequestBlob`.
+                                        if msg.is_none() && is_synced && prev.is_some() {
+                                            let mine = Some(session) == my_session;
+                                            if blobs.comment.changed {
+                                                msg = Some(if mine { "You changed comment.".to_string() } else { format!("{} changed comment.", target_name) });
+                                            } else if blobs.texture.changed {
+                                                msg = Some(if mine { "You changed avatar.".to_string() } else { format!("{} changed avatar.", target_name) });
                                             }
                                         }
-                                        let prev = prev.map(|(u, (comment, _))| (u, (comment, avatar.changed)));
-                                        // Skip the full list when nothing in it changed (e.g. an
-                                        // avatar blob reply, which only fills the byte cache).
+                                        let prev = prev.map(|(u, _)| (u, (blobs.comment.changed, blobs.texture.changed)));
+                                        // Skip the full list when nothing in it changed (e.g. a blob
+                                        // reply, which only fills the content cache).
                                         let user_changed = match (&prev, state.users.get(&session)) {
-                                            (Some((old, (comment_changed, _))), Some(now)) => *comment_changed || *old != light_user(now),
+                                            (Some((old, _)), Some(now)) => old != now,
                                             _ => true,
                                         };
                                         let host_events = match (hc_task.id().filter(|_| crate::plugin_host::has_plugins()), state.users.get(&session)) {
@@ -1051,7 +1025,8 @@ impl MumbleClient {
                                             _ => Vec::new(),
                                         };
                                         let users = (is_synced && user_changed).then(|| state.users_list());
-                                        (msg, users, host_events, (is_synced && avatar.bytes_changed).then_some(session))
+                                        let arrived = (is_synced && blobs.comment.content_changed, is_synced && blobs.texture.content_changed);
+                                        (msg, users, host_events, (session, arrived))
                                     };
                                     hc_task.refresh_if_synced();
                                     hc_task.post_all(host_events);
@@ -1074,17 +1049,12 @@ impl MumbleClient {
                                     if let Some(users) = users {
                                         handler_arc.on_users_updated(users);
                                     }
-                                    if let Some(session) = texture_arrived {
-                                        handler_arc.on_user_texture_changed(session);
+                                    let (session, (comment_arrived, texture_arrived)) = blobs_arrived;
+                                    if comment_arrived {
+                                        handler_arc.on_user_comment_changed(session);
                                     }
-
-                                    if !req_comments.is_empty() {
-                                        let req = proto::RequestBlob {
-                                            session_texture: vec![],
-                                            session_comment: req_comments,
-                                            channel_description: vec![],
-                                        };
-                                        let _ = cmd_tx_blob.try_send(OutgoingCommand::Proto(TYPE_REQUEST_BLOB, req.encode_to_vec()));
+                                    if texture_arrived {
+                                        handler_arc.on_user_texture_changed(session);
                                     }
                                 }
                             }
@@ -2442,29 +2412,38 @@ impl MumbleClient {
     /// Avatar bytes of `session_id`. When they are not cached yet but the
     /// user has an avatar, requests them once from the server (`RequestBlob`)
     /// and returns `None`; `on_user_texture_changed` fires when they arrive.
-    /// Like Mumble, avatars are only fetched for users actually shown.
+    /// Like Mumble, blobs are only fetched for what is actually shown.
     pub fn user_texture(&self, session_id: u32) -> Option<Vec<u8>> {
-        {
-            let state = self.state.read().unwrap();
-            let blobs = state.user_blobs.get(&session_id)?;
-            if let Some(texture) = &blobs.texture {
-                return Some(texture.to_vec());
-            }
-            if blobs.texture_hash.is_none() || blobs.texture_requested {
-                return None;
-            }
-        }
-        {
-            let mut state = self.state.write().unwrap();
-            let blobs = state.user_blobs.get_mut(&session_id)?;
-            if blobs.texture.is_some() || blobs.texture_hash.is_none() || blobs.texture_requested {
-                // Raced with another caller or a reply; read again next time.
-                return blobs.texture.as_ref().map(|t| t.to_vec());
-            }
-            blobs.texture_requested = true;
-        }
-        self.request_blob(vec![session_id], vec![], vec![]);
-        None
+        self.fetch_blob(
+            |st| st.user_blobs.get_mut(&session_id).map(|b| &mut b.texture),
+            |t| t.to_vec(),
+            || (vec![session_id], vec![], vec![]),
+        )
+    }
+
+    /// Comment HTML of `session_id`, fetched on demand like
+    /// [`Self::user_texture`]; `on_user_comment_changed` fires when it arrives.
+    pub fn user_comment(&self, session_id: u32) -> Option<String> {
+        self.fetch_blob(
+            |st| st.user_blobs.get_mut(&session_id).map(|b| &mut b.comment),
+            |c| c.to_string(),
+            || (vec![], vec![session_id], vec![]),
+        )
+    }
+
+    /// Description HTML of `channel_id`, fetched on demand like
+    /// [`Self::user_texture`]; `on_channel_description_changed` fires when it
+    /// arrives.
+    pub fn channel_description(&self, channel_id: u32) -> Option<String> {
+        self.fetch_blob(
+            |st| {
+                st.channel_blobs
+                    .get_mut(&channel_id)
+                    .map(|b| &mut b.description)
+            },
+            |d| d.to_string(),
+            || (vec![], vec![], vec![channel_id]),
+        )
     }
 
     pub fn remove_avatar(&self) {
@@ -2780,6 +2759,29 @@ impl MumbleClient {
 
 impl MumbleClient {
     /// Mic PCM from the audio worker (see the exported `push_mic_pcm`).
+    /// Cached blob content, or `None` after sending one `RequestBlob`
+    /// (`(textures, comments, descriptions)`) for an announced blob.
+    fn fetch_blob<T: ?Sized + AsRef<[u8]>, R>(
+        &self,
+        pick: impl FnOnce(&mut ClientState) -> Option<&mut crate::state::Blob<T>>,
+        convert: impl FnOnce(&T) -> R,
+        request: impl FnOnce() -> (Vec<u32>, Vec<u32>, Vec<u32>),
+    ) -> Option<R> {
+        {
+            let mut state = self.state.write().unwrap();
+            let blob = pick(&mut state)?;
+            if let Some(content) = &blob.content {
+                return Some(convert(content));
+            }
+            if !blob.begin_request() {
+                return None;
+            }
+        }
+        let (textures, comments, descriptions) = request();
+        self.request_blob(textures, comments, descriptions);
+        None
+    }
+
     pub(crate) fn push_mic_pcm_slice(&self, samples: &[f32], target: Option<u8>) {
         {
             let state = self.state.read().unwrap();
@@ -3053,7 +3055,7 @@ pub(crate) fn user_state_events(
 ) -> Vec<HostEvent> {
     let prev = prev.map(|(old, old_blobs)| {
         let changes = (
-            old.comment != new.0.comment,
+            old.comment_hash != new.0.comment_hash,
             old.texture_hash != new.0.texture_hash,
         );
         (old, old_blobs, changes)
@@ -3061,21 +3063,8 @@ pub(crate) fn user_state_events(
     user_state_events_light(conn, prev, new)
 }
 
-/// [`user_state_events`] with the comment and texture comparisons done by
-/// the caller (`(comment_changed, texture_changed)`), so `prev` need not
-/// carry those bytes.
-/// `u` without its comment, for cheap before/after comparisons.
-fn light_user(u: &UserInfo) -> UserInfo {
-    UserInfo {
-        name: u.name.clone(),
-        comment: None,
-        cert_hash: u.cert_hash.clone(),
-        texture_hash: u.texture_hash.clone(),
-        listening_channels: u.listening_channels.clone(),
-        ..*u
-    }
-}
-
+/// [`user_state_events`] with the comment and texture changes reported by
+/// the caller (`(comment_changed, texture_changed)`, from the blob update).
 pub(crate) fn user_state_events_light(
     conn: ConnId,
     prev: Option<(&UserInfo, &UserBlobs, (bool, bool))>,
@@ -3137,12 +3126,12 @@ pub(crate) fn user_state_events_light(
     check(old.is_recording != user.is_recording, UserField::Recording);
     check(
         comment_changed
-            || old_blobs.comment_hash != blobs.comment_hash
-            || old_blobs.comment_fetched != blobs.comment_fetched,
+            || old_blobs.comment.hash != blobs.comment.hash
+            || old_blobs.comment.content.is_some() != blobs.comment.content.is_some(),
         UserField::Comment,
     );
     check(
-        texture_changed || old_blobs.texture_hash != blobs.texture_hash,
+        texture_changed || old_blobs.texture.hash != blobs.texture.hash,
         UserField::Texture,
     );
     check(
@@ -3184,9 +3173,9 @@ pub(crate) fn channel_state_events(
     };
     check(old.parent_id != ch.parent_id, ChannelField::Parent);
     check(
-        old.description != ch.description
-            || old_blobs.description_hash != blobs.description_hash
-            || old_blobs.description_fetched != blobs.description_fetched,
+        old.description_hash != ch.description_hash
+            || old_blobs.description.hash != blobs.description.hash
+            || old_blobs.description.content.is_some() != blobs.description.content.is_some(),
         ChannelField::Description,
     );
     check(old.position != ch.position, ChannelField::Position);
@@ -3916,6 +3905,45 @@ impl HostConnection for ClientHostConn {
         Ok(())
     }
 
+    fn request_blobs(&self, sessions: &[u32], channels: &[u32]) {
+        if self.live().is_err() {
+            return;
+        }
+        let (session_comment, channel_description) = {
+            let mut state = self.state.write().unwrap();
+            let sessions: Vec<u32> = sessions
+                .iter()
+                .copied()
+                .filter(|s| {
+                    state
+                        .user_blobs
+                        .get_mut(s)
+                        .is_some_and(|b| b.comment.begin_request())
+                })
+                .collect();
+            let channels: Vec<u32> = channels
+                .iter()
+                .copied()
+                .filter(|c| {
+                    state
+                        .channel_blobs
+                        .get_mut(c)
+                        .is_some_and(|b| b.description.begin_request())
+                })
+                .collect();
+            (sessions, channels)
+        };
+        if session_comment.is_empty() && channel_description.is_empty() {
+            return;
+        }
+        let req = proto::RequestBlob {
+            session_texture: vec![],
+            session_comment,
+            channel_description,
+        };
+        let _ = self.enqueue(TYPE_REQUEST_BLOB, req.encode_to_vec());
+    }
+
     fn set_comment(&self, html: String) -> Result<(), HostError> {
         self.live()?;
         let me = self.my_session().ok_or(HostError::NotSynchronized)?;
@@ -4002,7 +4030,7 @@ mod plugin_host_tests {
             is_self_deafened: false,
             is_priority_speaker: false,
             is_recording: false,
-            comment: None,
+            comment_hash: None,
             user_id: None,
             is_talking: false,
             talking_state: TalkingState::Passive,
@@ -4017,7 +4045,7 @@ mod plugin_host_tests {
             id,
             parent_id: (id != 0).then_some(0),
             name: format!("c{id}"),
-            description: String::new(),
+            description_hash: None,
             position: 0,
             is_temporary: false,
             is_enter_restricted: false,
@@ -4125,7 +4153,7 @@ mod plugin_host_tests {
         new.is_self_deafened = true;
         new.name = "renamed".into();
         new.listening_channels = vec![4];
-        new.comment = Some("hi".into());
+        new.comment_hash = Some("c0".into());
         let ev = user_state_events(C, Some((&old, &b)), (&new, &b));
         let HostEvent::UserStateChanged { fields, .. } = &ev[0] else {
             panic!("{ev:?}")
@@ -4142,9 +4170,14 @@ mod plugin_host_tests {
         assert!(!fields.contains(&UserField::Deaf));
         // A newly announced comment hash / avatar hash is a change too.
         let nb = UserBlobs {
-            comment_hash: Some("aa".into()),
-            texture_hash: Some("bb".into()),
-            ..Default::default()
+            comment: crate::state::Blob {
+                hash: Some("aa".into()),
+                ..Default::default()
+            },
+            texture: crate::state::Blob {
+                hash: Some("bb".into()),
+                ..Default::default()
+            },
         };
         let ev = user_state_events(C, Some((&old, &b)), (&old, &nb));
         assert_eq!(
@@ -4188,15 +4221,22 @@ mod plugin_host_tests {
         );
         // Description blob fetched (hash known before, content now).
         let before = ChannelBlobs {
-            description_hash: Some("ab".into()),
-            description_fetched: false,
+            description: crate::state::Blob {
+                hash: Some("ab".into()),
+                ..Default::default()
+            },
         };
         let after = ChannelBlobs {
-            description_hash: Some("ab".into()),
-            description_fetched: true,
+            description: crate::state::Blob {
+                hash: Some("ab".into()),
+                content: Some(std::sync::Arc::from("long text")),
+                requested: false,
+            },
         };
         let mut described = c.clone();
-        described.description = "long text".into();
+        described.description_hash = Some("ab".into());
+        let mut c = c.clone();
+        c.description_hash = Some("ab".into());
         assert_eq!(
             channel_state_events(C, Some((&c, &before)), (&described, &after)),
             vec![HostEvent::ChannelStateChanged {

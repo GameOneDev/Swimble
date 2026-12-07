@@ -105,7 +105,7 @@ final class UserContextMenuNSView: NSView {
 
             menu.addItem(NSMenuItem.separator())
 
-            if let comment = user.comment, !comment.isEmpty {
+            if user.commentHash != nil {
                 let commentItem = NSMenuItem(title: "View Comment & Images...", action: #selector(handleComment), keyEquivalent: "")
                 commentItem.target = self
                 menu.addItem(commentItem)
@@ -117,7 +117,7 @@ final class UserContextMenuNSView: NSView {
                 menu.addItem(avatarItem)
             }
 
-            if (user.comment != nil && !user.comment!.isEmpty) || user.textureHash != nil {
+            if user.commentHash != nil || user.textureHash != nil {
                 menu.addItem(NSMenuItem.separator())
             }
 

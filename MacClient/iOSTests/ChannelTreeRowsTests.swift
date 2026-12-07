@@ -4,14 +4,14 @@ import XCTest
 /// Flattening the shared channel tree into list rows.
 final class ChannelTreeRowsTests: XCTestCase {
     private func channel(_ id: UInt32, _ name: String, parent: UInt32?) -> ChannelInfo {
-        ChannelInfo(id: id, parentId: parent, name: name, description: "", position: 0, isTemporary: false,
+        ChannelInfo(id: id, parentId: parent, name: name, descriptionHash: nil, position: 0, isTemporary: false,
                     isEnterRestricted: false, canEnter: true, permissions: nil, links: [], maxUsers: 0)
     }
 
     private func user(_ session: UInt32, _ name: String, in channel: UInt32) -> UserInfo {
         UserInfo(sessionId: session, channelId: channel, name: name, isMuted: false, isSuppressed: false,
                  isDeafened: false, isSelfMuted: false, isSelfDeafened: false, isPrioritySpeaker: false,
-                 isRecording: false, comment: nil, userId: nil, isTalking: false, talkingState: .passive,
+                 isRecording: false, commentHash: nil, userId: nil, isTalking: false, talkingState: .passive,
                  certHash: nil, textureHash: nil, listeningChannels: [])
     }
 

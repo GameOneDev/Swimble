@@ -104,7 +104,9 @@ pub struct ChannelInfo {
     pub id: u32,
     pub parent_id: Option<u32>,
     pub name: String,
-    pub description: String,
+    /// SHA-1 (lower-case hex) of the channel description, `None` without one.
+    /// The text is fetched on demand with `MumbleClient::channel_description`.
+    pub description_hash: Option<String>,
     pub position: i32,
     pub is_temporary: bool,
     pub is_enter_restricted: bool,
@@ -126,7 +128,9 @@ pub struct UserInfo {
     pub is_self_deafened: bool,
     pub is_priority_speaker: bool,
     pub is_recording: bool,
-    pub comment: Option<String>,
+    /// SHA-1 (lower-case hex) of the user's comment, `None` without one. The
+    /// text is fetched on demand with `MumbleClient::user_comment`.
+    pub comment_hash: Option<String>,
     pub user_id: Option<u32>,
     pub is_talking: bool,
     pub talking_state: TalkingState,
@@ -297,6 +301,12 @@ pub trait MumbleEventHandler: Send + Sync {
     /// Avatar bytes of `session_id` arrived or were dropped; read them with
     /// `MumbleClient::user_texture`.
     fn on_user_texture_changed(&self, session_id: u32);
+    /// The comment of `session_id` arrived or was dropped; read it with
+    /// `MumbleClient::user_comment`.
+    fn on_user_comment_changed(&self, session_id: u32);
+    /// The description of `channel_id` arrived or was dropped; read it with
+    /// `MumbleClient::channel_description`.
+    fn on_channel_description_changed(&self, channel_id: u32);
 }
 
 /// Forwards events only while `generation` still equals the generation this
@@ -390,6 +400,16 @@ impl MumbleEventHandler for GatedHandler {
             self.inner.on_user_texture_changed(session_id)
         }
     }
+    fn on_user_comment_changed(&self, session_id: u32) {
+        if self.live() {
+            self.inner.on_user_comment_changed(session_id)
+        }
+    }
+    fn on_channel_description_changed(&self, channel_id: u32) {
+        if self.live() {
+            self.inner.on_channel_description_changed(channel_id)
+        }
+    }
 }
 
 #[derive(uniffi::Record, Clone, Debug, Default)]
@@ -435,6 +455,8 @@ mod gate_tests {
         }
         fn on_command_failed(&self, _: String, _: String) {}
         fn on_user_texture_changed(&self, _: u32) {}
+        fn on_user_comment_changed(&self, _: u32) {}
+        fn on_channel_description_changed(&self, _: u32) {}
     }
 
     #[test]

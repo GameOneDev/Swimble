@@ -102,3 +102,27 @@ public struct RichDescriptionView: View {
         }
     }
 }
+
+/// Rich text that may still be on its way from the server (comments and channel
+/// descriptions are fetched on demand): shows a spinner until `rawHtml` arrives.
+public struct LazyRichDescriptionView: View {
+    public let rawHtml: String?
+    public let accentTint: Color
+
+    public init(rawHtml: String?, accentTint: Color = .cyan) {
+        self.rawHtml = rawHtml
+        self.accentTint = accentTint
+    }
+
+    public var body: some View {
+        if let rawHtml {
+            RichDescriptionView(rawHtml: rawHtml, accentTint: accentTint)
+        } else {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading…").foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, minHeight: 60)
+        }
+    }
+}

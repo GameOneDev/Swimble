@@ -699,6 +699,13 @@ public protocol MumbleClientProtocol: AnyObject, Sendable {
 
     func banUser(sessionId: UInt32, reason: String?)
 
+    /**
+     * Description HTML of `channel_id`, fetched on demand like
+     * [`Self::user_texture`]; `on_channel_description_changed` fires when it
+     * arrives.
+     */
+    func channelDescription(channelId: UInt32)  -> String?
+
     func clearCommentAndDisconnect()
 
     func configureAudioQuality(bitrate: UInt32, packetMs: UInt32, fec: Bool)
@@ -850,10 +857,16 @@ public protocol MumbleClientProtocol: AnyObject, Sendable {
     func unloadPositionalPlugin()
 
     /**
+     * Comment HTML of `session_id`, fetched on demand like
+     * [`Self::user_texture`]; `on_user_comment_changed` fires when it arrives.
+     */
+    func userComment(sessionId: UInt32)  -> String?
+
+    /**
      * Avatar bytes of `session_id`. When they are not cached yet but the
      * user has an avatar, requests them once from the server (`RequestBlob`)
      * and returns `None`; `on_user_texture_changed` fires when they arrive.
-     * Like Mumble, avatars are only fetched for users actually shown.
+     * Like Mumble, blobs are only fetched for what is actually shown.
      */
     func userTexture(sessionId: UInt32)  -> Data?
 
@@ -967,6 +980,21 @@ open func banUser(sessionId: UInt32, reason: String?)  {try! rustCall() {
         FfiConverterOptionString.lower(reason),uniffiCallStatus
     )
 }
+}
+
+    /**
+     * Description HTML of `channel_id`, fetched on demand like
+     * [`Self::user_texture`]; `on_channel_description_changed` fires when it
+     * arrives.
+     */
+open func channelDescription(channelId: UInt32) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_mumbleclient_channel_description(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(channelId),uniffiCallStatus
+    )
+})
 }
 
 open func clearCommentAndDisconnect()  {try! rustCall() {
@@ -1632,10 +1660,24 @@ open func unloadPositionalPlugin()  {try! rustCall() {
 }
 
     /**
+     * Comment HTML of `session_id`, fetched on demand like
+     * [`Self::user_texture`]; `on_user_comment_changed` fires when it arrives.
+     */
+open func userComment(sessionId: UInt32) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_mumbleclient_user_comment(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(sessionId),uniffiCallStatus
+    )
+})
+}
+
+    /**
      * Avatar bytes of `session_id`. When they are not cached yet but the
      * user has an avatar, requests them once from the server (`RequestBlob`)
      * and returns `None`; `on_user_texture_changed` fires when they arrive.
-     * Like Mumble, avatars are only fetched for users actually shown.
+     * Like Mumble, blobs are only fetched for what is actually shown.
      */
 open func userTexture(sessionId: UInt32) -> Data?  {
     return try!  FfiConverterOptionData.lift(try! rustCall() {
@@ -4369,7 +4411,11 @@ public struct ChannelInfo: Equatable, Hashable {
     public var id: UInt32
     public var parentId: UInt32?
     public var name: String
-    public var description: String
+    /**
+     * SHA-1 (lower-case hex) of the channel description, `None` without one.
+     * The text is fetched on demand with `MumbleClient::channel_description`.
+     */
+    public var descriptionHash: String?
     public var position: Int32
     public var isTemporary: Bool
     public var isEnterRestricted: Bool
@@ -4380,11 +4426,15 @@ public struct ChannelInfo: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: UInt32, parentId: UInt32?, name: String, description: String, position: Int32, isTemporary: Bool, isEnterRestricted: Bool, canEnter: Bool, permissions: UInt32?, links: [UInt32], maxUsers: UInt32) {
+    public init(id: UInt32, parentId: UInt32?, name: String,
+        /**
+         * SHA-1 (lower-case hex) of the channel description, `None` without one.
+         * The text is fetched on demand with `MumbleClient::channel_description`.
+         */descriptionHash: String?, position: Int32, isTemporary: Bool, isEnterRestricted: Bool, canEnter: Bool, permissions: UInt32?, links: [UInt32], maxUsers: UInt32) {
         self.id = id
         self.parentId = parentId
         self.name = name
-        self.description = description
+        self.descriptionHash = descriptionHash
         self.position = position
         self.isTemporary = isTemporary
         self.isEnterRestricted = isEnterRestricted
@@ -4413,7 +4463,7 @@ public struct FfiConverterTypeChannelInfo: FfiConverterRustBuffer {
                 id: FfiConverterUInt32.read(from: &buf),
                 parentId: FfiConverterOptionUInt32.read(from: &buf),
                 name: FfiConverterString.read(from: &buf),
-                description: FfiConverterString.read(from: &buf),
+                descriptionHash: FfiConverterOptionString.read(from: &buf),
                 position: FfiConverterInt32.read(from: &buf),
                 isTemporary: FfiConverterBool.read(from: &buf),
                 isEnterRestricted: FfiConverterBool.read(from: &buf),
@@ -4428,7 +4478,7 @@ public struct FfiConverterTypeChannelInfo: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.id, into: &buf)
         FfiConverterOptionUInt32.write(value.parentId, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
-        FfiConverterString.write(value.description, into: &buf)
+        FfiConverterOptionString.write(value.descriptionHash, into: &buf)
         FfiConverterInt32.write(value.position, into: &buf)
         FfiConverterBool.write(value.isTemporary, into: &buf)
         FfiConverterBool.write(value.isEnterRestricted, into: &buf)
@@ -5458,7 +5508,11 @@ public struct UserInfo: Equatable, Hashable {
     public var isSelfDeafened: Bool
     public var isPrioritySpeaker: Bool
     public var isRecording: Bool
-    public var comment: String?
+    /**
+     * SHA-1 (lower-case hex) of the user's comment, `None` without one. The
+     * text is fetched on demand with `MumbleClient::user_comment`.
+     */
+    public var commentHash: String?
     public var userId: UInt32?
     public var isTalking: Bool
     public var talkingState: TalkingState
@@ -5472,7 +5526,11 @@ public struct UserInfo: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sessionId: UInt32, channelId: UInt32, name: String, isMuted: Bool, isSuppressed: Bool, isDeafened: Bool, isSelfMuted: Bool, isSelfDeafened: Bool, isPrioritySpeaker: Bool, isRecording: Bool, comment: String?, userId: UInt32?, isTalking: Bool, talkingState: TalkingState, certHash: String?,
+    public init(sessionId: UInt32, channelId: UInt32, name: String, isMuted: Bool, isSuppressed: Bool, isDeafened: Bool, isSelfMuted: Bool, isSelfDeafened: Bool, isPrioritySpeaker: Bool, isRecording: Bool,
+        /**
+         * SHA-1 (lower-case hex) of the user's comment, `None` without one. The
+         * text is fetched on demand with `MumbleClient::user_comment`.
+         */commentHash: String?, userId: UInt32?, isTalking: Bool, talkingState: TalkingState, certHash: String?,
         /**
          * SHA-1 (lower-case hex) of the user's avatar, `None` without one. The
          * bytes are fetched on demand with `MumbleClient::user_texture`.
@@ -5487,7 +5545,7 @@ public struct UserInfo: Equatable, Hashable {
         self.isSelfDeafened = isSelfDeafened
         self.isPrioritySpeaker = isPrioritySpeaker
         self.isRecording = isRecording
-        self.comment = comment
+        self.commentHash = commentHash
         self.userId = userId
         self.isTalking = isTalking
         self.talkingState = talkingState
@@ -5522,7 +5580,7 @@ public struct FfiConverterTypeUserInfo: FfiConverterRustBuffer {
                 isSelfDeafened: FfiConverterBool.read(from: &buf),
                 isPrioritySpeaker: FfiConverterBool.read(from: &buf),
                 isRecording: FfiConverterBool.read(from: &buf),
-                comment: FfiConverterOptionString.read(from: &buf),
+                commentHash: FfiConverterOptionString.read(from: &buf),
                 userId: FfiConverterOptionUInt32.read(from: &buf),
                 isTalking: FfiConverterBool.read(from: &buf),
                 talkingState: FfiConverterTypeTalkingState.read(from: &buf),
@@ -5543,7 +5601,7 @@ public struct FfiConverterTypeUserInfo: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isSelfDeafened, into: &buf)
         FfiConverterBool.write(value.isPrioritySpeaker, into: &buf)
         FfiConverterBool.write(value.isRecording, into: &buf)
-        FfiConverterOptionString.write(value.comment, into: &buf)
+        FfiConverterOptionString.write(value.commentHash, into: &buf)
         FfiConverterOptionUInt32.write(value.userId, into: &buf)
         FfiConverterBool.write(value.isTalking, into: &buf)
         FfiConverterTypeTalkingState.write(value.talkingState, into: &buf)
@@ -6504,6 +6562,18 @@ public protocol MumbleEventHandler: AnyObject, Sendable {
      */
     func onUserTextureChanged(sessionId: UInt32)
 
+    /**
+     * The comment of `session_id` arrived or was dropped; read it with
+     * `MumbleClient::user_comment`.
+     */
+    func onUserCommentChanged(sessionId: UInt32)
+
+    /**
+     * The description of `channel_id` arrived or was dropped; read it with
+     * `MumbleClient::channel_description`.
+     */
+    func onChannelDescriptionChanged(channelId: UInt32)
+
 }
 
 
@@ -6890,6 +6960,54 @@ fileprivate struct UniffiCallbackInterfaceMumbleEventHandler {
                 }
                 return uniffiObj.onUserTextureChanged(
                      sessionId: try FfiConverterUInt32.lift(sessionId)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onUserCommentChanged: { (
+            uniffiHandle: UInt64,
+            sessionId: UInt32,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceMumbleEventHandler.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onUserCommentChanged(
+                     sessionId: try FfiConverterUInt32.lift(sessionId)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onChannelDescriptionChanged: { (
+            uniffiHandle: UInt64,
+            channelId: UInt32,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceMumbleEventHandler.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onChannelDescriptionChanged(
+                     channelId: try FfiConverterUInt32.lift(channelId)
                 )
             }
 
@@ -7610,6 +7728,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mumble_core_checksum_method_mumbleclient_ban_user() != 6515) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mumble_core_checksum_method_mumbleclient_channel_description() != 37316) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mumble_core_checksum_method_mumbleclient_clear_comment_and_disconnect() != 16762) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7811,7 +7932,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mumble_core_checksum_method_mumbleclient_unload_positional_plugin() != 1374) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_mumble_core_checksum_method_mumbleclient_user_texture() != 31089) {
+    if (uniffi_mumble_core_checksum_method_mumbleclient_user_comment() != 666) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_mumbleclient_user_texture() != 3521) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mumble_core_checksum_method_pluginmanagerffi_bind_to_connection() != 39726) {
@@ -8067,6 +8191,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mumble_core_checksum_method_mumbleeventhandler_on_user_texture_changed() != 31940) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_mumbleeventhandler_on_user_comment_changed() != 6098) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_mumbleeventhandler_on_channel_description_changed() != 1010) {
         return InitializationResult.apiChecksumMismatch
     }
 

@@ -63,7 +63,7 @@ pub fn user_value(u: &SnapUser) -> Value {
     m.insert("channel".into(), json!(u.channel_id));
     m.insert("hash".into(), json!(u.cert_hash));
     if let Some(c) = u.comment.known() {
-        m.insert("comment".into(), json!(c));
+        m.insert("comment".into(), json!(&**c));
     }
     m.insert("mute".into(), json!(u.is_muted));
     m.insert("deaf".into(), json!(u.is_deafened));
@@ -90,7 +90,7 @@ pub fn channel_value(c: &SnapChannel) -> Value {
     m.insert("parent".into(), json!(c.parent));
     m.insert("name".into(), json!(c.name));
     if let Some(d) = c.description.known() {
-        m.insert("description".into(), json!(d));
+        m.insert("description".into(), json!(&**d));
     }
     m.insert("position".into(), json!(c.position));
     m.insert("temporary".into(), json!(c.temporary));

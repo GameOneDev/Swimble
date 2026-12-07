@@ -78,6 +78,8 @@ impl MumbleEventHandler for Recorder {
         self.push(Ev::CommandFailed(c, r));
     }
     fn on_user_texture_changed(&self, _: u32) {}
+    fn on_user_comment_changed(&self, _: u32) {}
+    fn on_channel_description_changed(&self, _: u32) {}
 }
 
 async fn eventually(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {

@@ -16,6 +16,8 @@ struct TestHandlerInner {
     users: Vec<UserInfo>,
     chat_messages: Vec<ChatMessage>,
     textures_changed: Vec<u32>,
+    comments_changed: Vec<u32>,
+    descriptions_changed: Vec<u32>,
 }
 
 struct TestHandler {
@@ -124,6 +126,16 @@ impl MumbleEventHandler for TestHandler {
     }
     fn on_user_texture_changed(&self, session_id: u32) {
         self.inner.lock().unwrap().textures_changed.push(session_id);
+    }
+    fn on_user_comment_changed(&self, session_id: u32) {
+        self.inner.lock().unwrap().comments_changed.push(session_id);
+    }
+    fn on_channel_description_changed(&self, channel_id: u32) {
+        self.inner
+            .lock()
+            .unwrap()
+            .descriptions_changed
+            .push(channel_id);
     }
 }
 
@@ -615,10 +627,7 @@ async fn test_acl_admin_fixture() {
     .await;
     user.set_comment("Clear-on-exit integration fixture".into());
     wait_for(|| {
-        client.get_users().iter().any(|u| {
-            u.session_id == session
-                && u.comment.as_deref() == Some("Clear-on-exit integration fixture")
-        })
+        client.user_comment(session).as_deref() == Some("Clear-on-exit integration fixture")
     })
     .await;
     user.clear_comment_and_disconnect();
@@ -1115,7 +1124,7 @@ async fn live_server_forbidding_recording_is_honoured() {
 /// hash, `user_texture` requests the bytes once, and their arrival is reported
 /// without a full user-list update or another "changed avatar" line.
 #[tokio::test]
-async fn avatar_bytes_are_fetched_on_demand() {
+async fn avatars_and_comments_are_fetched_on_demand() {
     let failure = Arc::new(Mutex::new(None));
     assert!(mumble_core::connection::connect_tls(
         "127.0.0.1",
@@ -1197,10 +1206,115 @@ async fn avatar_bytes_are_fetched_on_demand() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(changed_lines(), 1, "a blob reply is not an avatar change");
 
+    // Comments work the same way.
+    let comment = format!("<p>{}</p>", "long comment ".repeat(40));
+    owner.set_comment(comment.clone());
+    let comment_hash = || {
+        seen.lock()
+            .unwrap()
+            .users
+            .iter()
+            .find(|u| u.session_id == session)
+            .and_then(|u| u.comment_hash.clone())
+    };
+    wait_for(|| comment_hash().is_some()).await;
+    let comment_lines = || {
+        seen.lock()
+            .unwrap()
+            .chat_messages
+            .iter()
+            .filter(|m| m.html_body.contains("changed comment"))
+            .count()
+    };
+    wait_for(|| comment_lines() == 1).await;
+    assert!(seen.lock().unwrap().comments_changed.is_empty());
+    assert_eq!(viewer.user_comment(session), None);
+    wait_for(|| seen.lock().unwrap().comments_changed.contains(&session)).await;
+    assert_eq!(viewer.user_comment(session), Some(comment));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(comment_lines(), 1, "a blob reply is not a comment change");
+
     // Removal clears the hash and the cached bytes.
     owner.remove_avatar();
     wait_for(|| owner_session().is_some_and(|(_, h)| h.is_none())).await;
     assert_eq!(viewer.user_texture(session), None);
+    for client in clients {
+        client.disconnect();
+    }
+}
+
+/// Channel descriptions are fetched on demand too. Needs the local Murmur's
+/// SuperUser password set to `swimbletest` (`mumble-server -supw swimbletest`)
+/// so the description of the root channel can be changed.
+#[tokio::test]
+#[ignore = "Requires a Murmur on 127.0.0.1:64738 with SuperUser password swimbletest"]
+async fn channel_descriptions_are_fetched_on_demand() {
+    let failure = Arc::new(Mutex::new(None));
+    assert!(mumble_core::connection::connect_tls(
+        "127.0.0.1",
+        64738,
+        None,
+        None,
+        "127.0.0.1",
+        64738,
+        None,
+        Arc::clone(&failure)
+    )
+    .await
+    .is_err());
+    let pin = failure.lock().unwrap().take().unwrap().fingerprint;
+    let tag = std::process::id();
+    let logins = [
+        ("SuperUser".to_string(), Some("swimbletest".to_string())),
+        (format!("SwimbleDescViewer{tag}"), None),
+    ];
+    let mut clients = Vec::new();
+    let mut inners = Vec::new();
+    for (name, password) in &logins {
+        let connected = Arc::new(Notify::new());
+        let handler = TestHandler::new(
+            Arc::clone(&connected),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        inners.push(Arc::clone(&handler.inner));
+        let client = MumbleClient::new(Box::new(handler));
+        let identity = generate_client_identity(name.clone());
+        client.connect(
+            "127.0.0.1".into(),
+            64738,
+            name.clone(),
+            password.clone(),
+            Some(identity.cert_pem),
+            Some(identity.key_pem),
+            Some(pin.clone()),
+        );
+        tokio::time::timeout(Duration::from_secs(5), connected.notified())
+            .await
+            .unwrap();
+        clients.push(client);
+    }
+    let (admin, viewer) = (&clients[0], &clients[1]);
+    let seen = Arc::clone(&inners[1]);
+    let root_hash = || {
+        seen.lock()
+            .unwrap()
+            .channels
+            .iter()
+            .find(|c| c.id == 0)
+            .and_then(|c| c.description_hash.clone())
+    };
+    let description = format!("<p>{} {tag}</p>", "root description ".repeat(40));
+    admin.set_channel_description(0, description.clone());
+    wait_for(|| root_hash().is_some()).await;
+    assert!(seen.lock().unwrap().descriptions_changed.is_empty());
+    assert_eq!(viewer.channel_description(0), None);
+    wait_for(|| seen.lock().unwrap().descriptions_changed.contains(&0)).await;
+    assert_eq!(viewer.channel_description(0), Some(description));
+
+    admin.set_channel_description(0, String::new());
+    wait_for(|| root_hash().is_none()).await;
+    assert_eq!(viewer.channel_description(0), None);
     for client in clients {
         client.disconnect();
     }

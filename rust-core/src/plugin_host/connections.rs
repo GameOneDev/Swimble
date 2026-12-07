@@ -73,7 +73,7 @@ pub struct SnapUser {
     pub cert_hash: String,
     /// Registered user id, if registered.
     pub user_id: Option<u32>,
-    pub comment: BlobState<String>,
+    pub comment: BlobState<Arc<str>>,
     pub is_muted: bool,
     pub is_deafened: bool,
     pub self_mute: bool,
@@ -100,7 +100,7 @@ pub struct SnapChannel {
     /// Parent channel id; `None` for the root channel (id 0).
     pub parent: Option<i32>,
     pub name: String,
-    pub description: BlobState<String>,
+    pub description: BlobState<Arc<str>>,
     pub position: i32,
     pub temporary: bool,
     pub links: Vec<i32>,
@@ -295,6 +295,10 @@ pub trait HostConnection: Send + Sync {
     fn set_self_deaf(&self, deafened: bool) -> Result<(), HostError>;
 
     fn set_comment(&self, html: String) -> Result<(), HostError>;
+
+    /// Ask the server for unsynchronized comments (by session) and channel
+    /// descriptions, once each, as Mumble does when a plugin reads one.
+    fn request_blobs(&self, _sessions: &[u32], _channels: &[u32]) {}
 
     /// Enqueue a server action on behalf of `plugin` (for UI attribution).
     /// `Err` means it was not sent (nothing will be reported). On `Ok` the

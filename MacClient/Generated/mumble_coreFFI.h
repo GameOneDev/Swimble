@@ -348,6 +348,20 @@ typedef void (*UniffiCallbackInterfaceMumbleEventHandlerMethod14)(uint64_t, uint
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MUMBLE_EVENT_HANDLER_METHOD15
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MUMBLE_EVENT_HANDLER_METHOD15
+typedef void (*UniffiCallbackInterfaceMumbleEventHandlerMethod15)(uint64_t, uint32_t, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MUMBLE_EVENT_HANDLER_METHOD16
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MUMBLE_EVENT_HANDLER_METHOD16
+typedef void (*UniffiCallbackInterfaceMumbleEventHandlerMethod16)(uint64_t, uint32_t, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_PLUGIN_UI_DELEGATE_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_PLUGIN_UI_DELEGATE_METHOD0
 typedef void (*UniffiCallbackInterfacePluginUiDelegateMethod0)(uint64_t, void* _Nonnull,
@@ -550,6 +564,8 @@ typedef struct UniffiVTableCallbackInterfaceMumbleEventHandler {
     UniffiCallbackInterfaceMumbleEventHandlerMethod12 _Nonnull onConnectionError;
     UniffiCallbackInterfaceMumbleEventHandlerMethod13 _Nonnull onCommandFailed;
     UniffiCallbackInterfaceMumbleEventHandlerMethod14 _Nonnull onUserTextureChanged;
+    UniffiCallbackInterfaceMumbleEventHandlerMethod15 _Nonnull onUserCommentChanged;
+    UniffiCallbackInterfaceMumbleEventHandlerMethod16 _Nonnull onChannelDescriptionChanged;
 } UniffiVTableCallbackInterfaceMumbleEventHandler;
 
 #endif
@@ -625,6 +641,11 @@ uint64_t uniffi_mumble_core_fn_method_mumbleclient_audio_port_handle(uint64_t pt
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_BAN_USER
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_BAN_USER
 void uniffi_mumble_core_fn_method_mumbleclient_ban_user(uint64_t ptr, uint32_t session_id, RustBuffer reason, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_CHANNEL_DESCRIPTION
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_CHANNEL_DESCRIPTION
+RustBuffer uniffi_mumble_core_fn_method_mumbleclient_channel_description(uint64_t ptr, uint32_t channel_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_CLEAR_COMMENT_AND_DISCONNECT
@@ -960,6 +981,11 @@ void uniffi_mumble_core_fn_method_mumbleclient_stop_recording(uint64_t ptr, Rust
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_UNLOAD_POSITIONAL_PLUGIN
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_UNLOAD_POSITIONAL_PLUGIN
 void uniffi_mumble_core_fn_method_mumbleclient_unload_positional_plugin(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_USER_COMMENT
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_USER_COMMENT
+RustBuffer uniffi_mumble_core_fn_method_mumbleclient_user_comment(uint64_t ptr, uint32_t session_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_USER_TEXTURE
@@ -1723,6 +1749,12 @@ uint16_t uniffi_mumble_core_checksum_method_mumbleclient_ban_user(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_CHANNEL_DESCRIPTION
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_CHANNEL_DESCRIPTION
+uint16_t uniffi_mumble_core_checksum_method_mumbleclient_channel_description(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_CLEAR_COMMENT_AND_DISCONNECT
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_CLEAR_COMMENT_AND_DISCONNECT
 uint16_t uniffi_mumble_core_checksum_method_mumbleclient_clear_comment_and_disconnect(void
@@ -2122,6 +2154,12 @@ uint16_t uniffi_mumble_core_checksum_method_mumbleclient_stop_recording(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_UNLOAD_POSITIONAL_PLUGIN
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_UNLOAD_POSITIONAL_PLUGIN
 uint16_t uniffi_mumble_core_checksum_method_mumbleclient_unload_positional_plugin(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_USER_COMMENT
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_USER_COMMENT
+uint16_t uniffi_mumble_core_checksum_method_mumbleclient_user_comment(void
 
 );
 #endif
@@ -2638,6 +2676,18 @@ uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_command_failed
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_USER_TEXTURE_CHANGED
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_USER_TEXTURE_CHANGED
 uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_user_texture_changed(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_USER_COMMENT_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_USER_COMMENT_CHANGED
+uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_user_comment_changed(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_CHANNEL_DESCRIPTION_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_CHANNEL_DESCRIPTION_CHANGED
+uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_channel_description_changed(void
 
 );
 #endif

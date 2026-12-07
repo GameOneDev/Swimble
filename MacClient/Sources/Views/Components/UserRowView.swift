@@ -91,7 +91,7 @@ public struct UserRowView: View {
     }
 
     @ViewBuilder
-    private func commentPopoverContent(comment: String) -> some View {
+    private var commentPopoverContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 if let avatar = avatarImage {
@@ -129,7 +129,7 @@ public struct UserRowView: View {
             Divider()
 
             ScrollView(.vertical, showsIndicators: true) {
-                RichDescriptionView(rawHtml: comment, accentTint: store.accentTint)
+                LazyRichDescriptionView(rawHtml: store.comment(for: user), accentTint: store.accentTint)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -140,17 +140,18 @@ public struct UserRowView: View {
     }
 
     @ViewBuilder
-    private func commentButtonView(comment: String) -> some View {
-        let hasImages = containsImages(comment)
+    private var commentButtonView: some View {
+        // Decided once the comment was fetched (opening the popover fetches it).
+        let hasImages = store.cachedComment(for: user).map(containsImages) ?? false
         Button(action: { showCommentPopover.toggle() }) {
             Image(systemName: hasImages ? "photo.badge.bubble.fill" : "text.bubble.fill")
                 .font(.caption2)
                 .foregroundStyle(hasImages ? store.accentTint : Color.blue.opacity(0.85))
         }
         .buttonStyle(.plain)
-        .help(hasImages ? "View Comment & Images" : "Comment: \(comment)")
+        .help(hasImages ? "View Comment & Images" : "View Comment")
         .popover(isPresented: $showCommentPopover, arrowEdge: .trailing) {
-            commentPopoverContent(comment: comment)
+            commentPopoverContent
         }
     }
 
@@ -239,8 +240,8 @@ public struct UserRowView: View {
 
             Spacer()
 
-            if let comment = user.comment, !comment.isEmpty {
-                commentButtonView(comment: comment)
+            if user.commentHash != nil {
+                commentButtonView
             }
 
             // Plugin badges/icons for this user (`user_decoration` slot).
@@ -304,7 +305,7 @@ public struct UserRowView: View {
 
                 Divider()
 
-                if let comment = user.comment, !comment.isEmpty {
+                if user.commentHash != nil {
                     Button("View Comment & Images...") {
                         showCommentPopover = true
                     }
@@ -316,7 +317,7 @@ public struct UserRowView: View {
                     }
                 }
 
-                if (user.comment != nil && !user.comment!.isEmpty) || avatarImage != nil {
+                if user.commentHash != nil || avatarImage != nil {
                     Divider()
                 }
 

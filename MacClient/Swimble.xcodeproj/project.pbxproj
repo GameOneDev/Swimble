@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		00761973CACC3265BFDF0240 /* BlobCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89E217D33E54D09BE1AEBB4B /* BlobCache.swift */; };
 		024FC03E749FF1EEB565F4F2 /* ChatText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F5C8A531AE6CD38B01338B9 /* ChatText.swift */; };
 		02CA3B1EDA3E5D14DA869BC2 /* ChatComposerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A642F2276AA21703ED8981E /* ChatComposerTests.swift */; };
 		0313BBDAEB853EA4E29667A7 /* CertificateWizardModal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55568C3F69D99EF643DCC4DA /* CertificateWizardModal.swift */; };
@@ -126,6 +127,7 @@
 		A676940891AE9280026BD1F4 /* ConnectedRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 512DF8613A8C0E57107F8F4D /* ConnectedRootView.swift */; };
 		A759CCA92346E0310958C402 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7C94C2C72102F10038ADCA8F /* SystemConfiguration.framework */; };
 		A9479EE9D33D0FF23EA15337 /* ChatImageDecoding.swift in Sources */ = {isa = PBXBuildFile; fileRef = 825D8AD93FF7B610B44AC9D6 /* ChatImageDecoding.swift */; };
+		A9706876B60E7BD11349E02C /* BlobCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89E217D33E54D09BE1AEBB4B /* BlobCache.swift */; };
 		A9D66A00A673A15747CA57BA /* AudioSessionPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D4523568A77A0B2C67FCA18 /* AudioSessionPolicyTests.swift */; };
 		AA1C47A6252991DB381A2884 /* ChatComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C6F26B30AD9C73ED251BC0E /* ChatComposer.swift */; };
 		AA64A68DAFE6C49117EFDDD4 /* ChannelRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEA6C7D03FA5BEA5BB8BE052 /* ChannelRowView.swift */; };
@@ -321,6 +323,7 @@
 		82F3F1C285AEF82DA686B989 /* VoiceAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudioEngine.swift; sourceTree = "<group>"; };
 		85CFE21850D8222E1FE29AD6 /* UserStatsModal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserStatsModal.swift; sourceTree = "<group>"; };
 		883AD235922AE26301C44907 /* SessionFocusObserver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionFocusObserver.swift; sourceTree = "<group>"; };
+		89E217D33E54D09BE1AEBB4B /* BlobCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobCache.swift; sourceTree = "<group>"; };
 		8D75388A3A0B276E8E23E2A3 /* ChannelTreeSidebar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelTreeSidebar.swift; sourceTree = "<group>"; };
 		8E8F3C8B2F457799F4BC3CAE /* IOSSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSSettingsTests.swift; sourceTree = "<group>"; };
 		90281F12C63E300CFA61BE16 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
@@ -531,6 +534,7 @@
 		5C917068DE3F74A261DB6123 /* Store */ = {
 			isa = PBXGroup;
 			children = (
+				89E217D33E54D09BE1AEBB4B /* BlobCache.swift */,
 				73DC8C96AE93ED4ABD0BC3AB /* MumbleStore.swift */,
 			);
 			path = Store;
@@ -1042,6 +1046,7 @@
 			files = (
 				56FB227B0D734AEFD877E80D /* AudioRecorder.swift in Sources */,
 				D6CE5CCE47F95B74EABC644E /* AudioSessionPolicy.swift in Sources */,
+				00761973CACC3265BFDF0240 /* BlobCache.swift in Sources */,
 				ED6EED773722DFD8D6391581 /* CertificateActions.swift in Sources */,
 				123649571BAE0AA8F1C4F25A /* CertificateFlow.swift in Sources */,
 				A0639BC516DE5B4AEF8CED22 /* CertificateView.swift in Sources */,
@@ -1123,6 +1128,7 @@
 				50F0164E212B5ED1A161AE04 /* AudioStatisticsModal.swift in Sources */,
 				3D31DE6D2BB3985B64EE178E /* AudioWizardModal.swift in Sources */,
 				DE181B7F1F566FC9A5015AF8 /* BanListModal.swift in Sources */,
+				A9706876B60E7BD11349E02C /* BlobCache.swift in Sources */,
 				AD1729F95E96895A3E0713A3 /* CameraCaptureService.swift in Sources */,
 				B541E8AC0C58CFAAD0E35ADB /* CaptureChipView.swift in Sources */,
 				829163B6AD0D8B687BF45591 /* CertificateActions.swift in Sources */,

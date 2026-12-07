@@ -346,11 +346,16 @@ fn channel_of(snap: &ConnSnapshot, id: i32) -> Result<&SnapChannel, i32> {
     snap.channel(id).ok_or(ErrorCode::CHANNEL_NOT_FOUND)
 }
 
-fn blob(b: &BlobState<String>) -> Result<String, i32> {
+/// Blob content; an unsynchronized one is requested from the server (once)
+/// so a later call can return it, as in Mumble.
+fn blob(b: &BlobState<Arc<str>>, request: impl FnOnce()) -> Result<String, i32> {
     match b {
         BlobState::Absent => Ok(String::new()),
-        BlobState::Unsynchronized => Err(ErrorCode::UNSYNCHRONIZED_BLOB),
-        BlobState::Known(s) => Ok(s.clone()),
+        BlobState::Unsynchronized => {
+            request();
+            Err(ErrorCode::UNSYNCHRONIZED_BLOB)
+        }
+        BlobState::Known(s) => Ok(s.to_string()),
     }
 }
 
@@ -546,8 +551,10 @@ unsafe extern "C" fn get_user_comment(
     comment: *mut *const c_char,
 ) -> mumble_error_t {
     guard(|| {
-        let r = with_synced(caller, connection, move |_, _, (_, _, snap)| {
-            blob(&user_of(&snap, user_id)?.comment)
+        let r = with_synced(caller, connection, move |_, _, (_, conn, snap)| {
+            blob(&user_of(&snap, user_id)?.comment, || {
+                conn.request_blobs(&[user_id], &[])
+            })
         });
         write_string(caller, "getUserComment", comment, r)
     })
@@ -560,8 +567,10 @@ unsafe extern "C" fn get_channel_description(
     description: *mut *const c_char,
 ) -> mumble_error_t {
     guard(|| {
-        let r = with_synced(caller, connection, move |_, _, (_, _, snap)| {
-            blob(&channel_of(&snap, channel_id)?.description)
+        let r = with_synced(caller, connection, move |_, _, (_, conn, snap)| {
+            blob(&channel_of(&snap, channel_id)?.description, || {
+                conn.request_blobs(&[], &[channel_id as u32])
+            })
         });
         write_string(caller, "getChannelDescription", description, r)
     })

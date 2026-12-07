@@ -7,42 +7,131 @@ use crate::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Blob bookkeeping for one user: Murmur sends long comments and avatars only
-/// as a SHA-1 hash until the client requests them (`RequestBlob`).
+/// One server blob: a user comment, avatar or channel description. Murmur
+/// sends large ones only as a SHA-1 hash until the client asks for them with
+/// `RequestBlob`; like Mumble, Swimble only asks for blobs that are shown
+/// (`MumbleClient::user_comment`, `user_texture`, `channel_description`),
+/// so content is held only for those.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Blob<T: ?Sized> {
+    /// Announced hash (lower-case hex); `None` when there is no blob.
+    pub hash: Option<String>,
+    /// The content matching `hash`, once received.
+    pub content: Option<Arc<T>>,
+    /// A `RequestBlob` for the current hash was sent.
+    pub requested: bool,
+}
+
+impl<T: ?Sized> Clone for Blob<T> {
+    fn clone(&self) -> Self {
+        Self {
+            hash: self.hash.clone(),
+            content: self.content.clone(),
+            requested: self.requested,
+        }
+    }
+}
+
+impl<T: ?Sized> Default for Blob<T> {
+    fn default() -> Self {
+        Self {
+            hash: None,
+            content: None,
+            requested: false,
+        }
+    }
+}
+
+/// What a state message changed about one [`Blob`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlobUpdate {
+    /// The blob itself (its hash) changed or was removed.
+    pub changed: bool,
+    /// Content arrived (inline or as a `RequestBlob` reply) or was dropped.
+    pub content_changed: bool,
+}
+
+impl<T: ?Sized + AsRef<[u8]>> Blob<T> {
+    /// Announced but its content not received yet
+    /// (`MUMBLE_EC_UNSYNCHRONIZED_BLOB` for plugins).
+    pub fn unsynchronized(&self) -> bool {
+        self.hash.is_some() && self.content.is_none()
+    }
+
+    /// Mark the content as requested; `false` when there is nothing to
+    /// request (no blob, content known, or already requested).
+    pub fn begin_request(&mut self) -> bool {
+        if self.hash.is_none() || self.content.is_some() || self.requested {
+            return false;
+        }
+        self.requested = true;
+        true
+    }
+
+    /// Apply a state message's hash and/or inline content (empty = removed).
+    fn apply(&mut self, new_hash: Option<&[u8]>, new_content: Option<Arc<T>>) -> BlobUpdate {
+        let old_hash = self.hash.clone();
+        if let Some(hash) = new_hash {
+            self.hash = (!hash.is_empty()).then(|| hex_lower(hash));
+        }
+        if let Some(content) = &new_content {
+            let bytes = (**content).as_ref();
+            if bytes.is_empty() {
+                self.hash = None;
+            } else if new_hash.is_none() {
+                // Murmur's blob hash is the SHA-1 of the content.
+                use sha1::Digest;
+                self.hash = Some(hex_lower(&sha1::Sha1::digest(bytes)));
+            }
+        }
+        let mut update = BlobUpdate::default();
+        if self.hash != old_hash {
+            update.changed = true;
+            self.requested = false;
+            if self.content.take().is_some() {
+                update.content_changed = true;
+            }
+        }
+        if let Some(content) = new_content {
+            self.requested = false;
+            let bytes = (*content).as_ref();
+            let same = self.content.as_deref().is_some_and(|c| c.as_ref() == bytes);
+            if !bytes.is_empty() && !same {
+                self.content = Some(content);
+                update.content_changed = true;
+            }
+        }
+        update
+    }
+
+    /// Content state for the plugin API.
+    fn state(&self) -> BlobState<Arc<T>> {
+        match (&self.hash, &self.content) {
+            (_, Some(c)) => BlobState::Known(Arc::clone(c)),
+            (Some(_), None) => BlobState::Unsynchronized,
+            (None, None) => BlobState::Absent,
+        }
+    }
+}
+
+/// Blob bookkeeping for one user.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserBlobs {
-    /// Announced comment hash (lower-case hex), if any.
-    pub comment_hash: Option<String>,
-    /// The comment content matching the current state is known.
-    pub comment_fetched: bool,
-    /// Announced avatar hash (lower-case hex), if any.
-    pub texture_hash: Option<String>,
-    /// The avatar content matching the current state is known.
-    pub texture_fetched: bool,
-    /// Avatar bytes, once known. Kept here (not in [`UserInfo`]) so user
-    /// lists crossing to Swift stay small; fetched on demand like Mumble
-    /// does (see `MumbleClient::user_texture`).
-    pub texture: Option<Arc<[u8]>>,
-    /// A `RequestBlob` for the current avatar hash was sent.
-    pub texture_requested: bool,
+    pub comment: Blob<str>,
+    pub texture: Blob<[u8]>,
 }
 
-/// What [`ClientState::update_user`] changed about a user's avatar.
+/// What [`ClientState::update_user`] changed about a user's blobs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AvatarUpdate {
-    /// The announced avatar (its hash) changed or was removed.
-    pub changed: bool,
-    /// Avatar bytes arrived (inline or as a blob reply) or were dropped.
-    pub bytes_changed: bool,
+pub struct UserBlobUpdate {
+    pub comment: BlobUpdate,
+    pub texture: BlobUpdate,
 }
 
-/// Blob bookkeeping for one channel description.
+/// Blob bookkeeping for one channel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChannelBlobs {
-    /// Announced description hash (lower-case hex), if any.
-    pub description_hash: Option<String>,
-    /// The description matching the current state is known.
-    pub description_fetched: bool,
+    pub description: Blob<str>,
 }
 
 /// Lower-case hex of `bytes`.
@@ -189,13 +278,16 @@ impl ClientState {
         self.channel_blobs.clear();
     }
 
-    pub fn update_channel(&mut self, state: proto::ChannelState) -> Option<ChannelInfo> {
-        let id = state.channel_id?;
+    /// Apply a `ChannelState`; returns what changed about the description.
+    pub fn update_channel(&mut self, state: proto::ChannelState) -> BlobUpdate {
+        let Some(id) = state.channel_id else {
+            return BlobUpdate::default();
+        };
         let entry = self.channels.entry(id).or_insert_with(|| ChannelInfo {
             id,
             parent_id: None,
             name: String::new(),
-            description: String::new(),
+            description_hash: None,
             position: 0,
             is_temporary: false,
             is_enter_restricted: false,
@@ -224,24 +316,11 @@ impl ClientState {
             entry.name = name;
         }
         let blobs = self.channel_blobs.entry(id).or_default();
-        if let Some(hash) = state.description_hash.as_deref() {
-            if hash.is_empty() {
-                blobs.description_hash = None;
-            } else {
-                let hex = hex_lower(hash);
-                if blobs.description_hash.as_deref() != Some(hex.as_str()) {
-                    blobs.description_fetched = false;
-                }
-                blobs.description_hash = Some(hex);
-            }
-        }
-        if let Some(desc) = state.description {
-            blobs.description_fetched = true;
-            if desc.is_empty() {
-                blobs.description_hash = None;
-            }
-            entry.description = desc;
-        }
+        let description = blobs.description.apply(
+            state.description_hash.as_deref(),
+            state.description.map(Arc::<str>::from),
+        );
+        entry.description_hash = blobs.description.hash.clone();
         if let Some(pos) = state.position {
             entry.position = pos;
         }
@@ -258,7 +337,6 @@ impl ClientState {
             }
         }
 
-        let updated = entry.clone();
         for linked in &state.links_add {
             if let Some(other) = self.channels.get_mut(linked) {
                 if !other.links.contains(&id) {
@@ -271,7 +349,7 @@ impl ClientState {
                 other.links.retain(|&channel| channel != id);
             }
         }
-        Some(updated)
+        description
     }
 
     pub fn remove_channel(&mut self, channel_id: u32) -> Option<ChannelInfo> {
@@ -282,7 +360,8 @@ impl ClientState {
         self.channels.remove(&channel_id)
     }
 
-    pub fn update_user(&mut self, state: proto::UserState) -> AvatarUpdate {
+    /// Apply a `UserState`; returns what changed about the comment and avatar.
+    pub fn update_user(&mut self, state: proto::UserState) -> UserBlobUpdate {
         let session = state.session.unwrap_or(0);
         let entry = self.users.entry(session).or_insert_with(|| UserInfo {
             session_id: session,
@@ -295,7 +374,7 @@ impl ClientState {
             is_self_deafened: false,
             is_priority_speaker: false,
             is_recording: false,
-            comment: None,
+            comment_hash: None,
             user_id: None,
             is_talking: false,
             talking_state: TalkingState::Passive,
@@ -332,67 +411,18 @@ impl ClientState {
             entry.is_recording = rec;
         }
         let blobs = self.user_blobs.entry(session).or_default();
-        if let Some(hash) = state.comment_hash.as_deref() {
-            if hash.is_empty() {
-                blobs.comment_hash = None;
-            } else {
-                let hex = hex_lower(hash);
-                if blobs.comment_hash.as_deref() != Some(hex.as_str()) {
-                    blobs.comment_fetched = false;
-                }
-                blobs.comment_hash = Some(hex);
-            }
-        }
-        if let Some(comment) = state.comment.as_deref() {
-            blobs.comment_fetched = true;
-            if comment.is_empty() {
-                blobs.comment_hash = None;
-            }
-        }
-        let mut avatar = AvatarUpdate::default();
-        let old_texture_hash = blobs.texture_hash.clone();
-        if let Some(hash) = state.texture_hash.as_deref() {
-            if hash.is_empty() {
-                blobs.texture_hash = None;
-            } else {
-                let hex = hex_lower(hash);
-                if blobs.texture_hash.as_deref() != Some(hex.as_str()) {
-                    blobs.texture_fetched = false;
-                }
-                blobs.texture_hash = Some(hex);
-            }
-        }
-        if let Some(texture) = state.texture.as_deref() {
-            blobs.texture_fetched = true;
-            if texture.is_empty() {
-                blobs.texture_hash = None;
-            } else {
-                // Murmur's texture hash is the SHA-1 of the bytes.
-                use sha1::Digest;
-                blobs.texture_hash = Some(hex_lower(&sha1::Sha1::digest(texture)));
-            }
-        }
-        if blobs.texture_hash != old_texture_hash {
-            avatar.changed = true;
-            blobs.texture_requested = false;
-            if blobs.texture.take().is_some() {
-                avatar.bytes_changed = true;
-            }
-        }
-        if let Some(texture) = state.texture {
-            blobs.texture_requested = false;
-            if !texture.is_empty() {
-                blobs.texture = Some(Arc::from(texture));
-                avatar.bytes_changed = true;
-            }
-        }
-        if let Some(comment) = state.comment {
-            if comment.is_empty() {
-                entry.comment = None;
-            } else {
-                entry.comment = Some(comment);
-            }
-        }
+        let update = UserBlobUpdate {
+            comment: blobs.comment.apply(
+                state.comment_hash.as_deref(),
+                state.comment.map(Arc::<str>::from),
+            ),
+            texture: blobs.texture.apply(
+                state.texture_hash.as_deref(),
+                state.texture.map(Arc::<[u8]>::from),
+            ),
+        };
+        entry.comment_hash = blobs.comment.hash.clone();
+        entry.texture_hash = blobs.texture.hash.clone();
         for id in &state.listening_channel_add {
             if !entry.listening_channels.contains(id) {
                 entry.listening_channels.push(*id);
@@ -407,15 +437,28 @@ impl ClientState {
         if let Some(hash) = state.hash {
             entry.cert_hash = Some(hash);
         }
-        entry.texture_hash = blobs.texture_hash.clone();
-        avatar
+        update
     }
 
     /// Cached avatar bytes of `session`, if they were received.
     pub fn user_texture(&self, session: u32) -> Option<Arc<[u8]>> {
         self.user_blobs
             .get(&session)
-            .and_then(|b| b.texture.clone())
+            .and_then(|b| b.texture.content.clone())
+    }
+
+    /// Cached comment of `session`, if it was received.
+    pub fn user_comment(&self, session: u32) -> Option<Arc<str>> {
+        self.user_blobs
+            .get(&session)
+            .and_then(|b| b.comment.content.clone())
+    }
+
+    /// Cached description of `channel`, if it was received.
+    pub fn channel_description(&self, channel: u32) -> Option<Arc<str>> {
+        self.channel_blobs
+            .get(&channel)
+            .and_then(|b| b.description.content.clone())
     }
 
     pub fn remove_user(&mut self, session: u32) -> Option<UserInfo> {
@@ -425,27 +468,17 @@ impl ClientState {
 
     /// Comment state for the plugin API: announced-but-unfetched hashes are
     /// [`BlobState::Unsynchronized`] (`MUMBLE_EC_UNSYNCHRONIZED_BLOB`).
-    pub fn user_comment_state(&self, session: u32) -> BlobState<String> {
-        let blobs = self.user_blobs.get(&session);
-        if blobs.is_some_and(|b| b.comment_hash.is_some() && !b.comment_fetched) {
-            return BlobState::Unsynchronized;
-        }
-        match self.users.get(&session).and_then(|u| u.comment.clone()) {
-            Some(c) if !c.is_empty() => BlobState::Known(c),
-            _ => BlobState::Absent,
-        }
+    pub fn user_comment_state(&self, session: u32) -> BlobState<Arc<str>> {
+        self.user_blobs
+            .get(&session)
+            .map_or(BlobState::Absent, |b| b.comment.state())
     }
 
     /// Description state for the plugin API (see [`Self::user_comment_state`]).
-    pub fn channel_description_state(&self, channel: u32) -> BlobState<String> {
-        let blobs = self.channel_blobs.get(&channel);
-        if blobs.is_some_and(|b| b.description_hash.is_some() && !b.description_fetched) {
-            return BlobState::Unsynchronized;
-        }
-        match self.channels.get(&channel) {
-            Some(c) if !c.description.is_empty() => BlobState::Known(c.description.clone()),
-            _ => BlobState::Absent,
-        }
+    pub fn channel_description_state(&self, channel: u32) -> BlobState<Arc<str>> {
+        self.channel_blobs
+            .get(&channel)
+            .map_or(BlobState::Absent, |b| b.description.state())
     }
 
     /// Plugin-host view of this connection. `title`, `host` and `port` are
@@ -472,8 +505,8 @@ impl ClientState {
                     recording: u.is_recording,
                     talking: talking_to_mumble(u.talking_state),
                     texture_known: u.texture_hash.is_some(),
-                    texture_hash: blobs.and_then(|b| b.texture_hash.clone()),
-                    comment_hash: blobs.and_then(|b| b.comment_hash.clone()),
+                    texture_hash: blobs.and_then(|b| b.texture.hash.clone()),
+                    comment_hash: blobs.and_then(|b| b.comment.hash.clone()),
                     listening: u.listening_channels.iter().map(|c| *c as i32).collect(),
                 })
             })
@@ -502,7 +535,7 @@ impl ClientState {
                     description_hash: self
                         .channel_blobs
                         .get(&c.id)
-                        .and_then(|b| b.description_hash.clone()),
+                        .and_then(|b| b.description.hash.clone()),
                 })
             })
             .collect();
@@ -630,6 +663,12 @@ mod plugin_host_state_tests {
         assert_eq!(talking_to_mumble(TalkingState::Shout), 3);
     }
 
+    /// Murmur's blob hash: SHA-1 of the content.
+    fn sha(content: &[u8]) -> Vec<u8> {
+        use sha1::Digest;
+        sha1::Sha1::digest(content).to_vec()
+    }
+
     fn user_state(session: u32) -> proto::UserState {
         proto::UserState {
             session: Some(session),
@@ -644,12 +683,13 @@ mod plugin_host_state_tests {
         st.update_user(user_state(1));
         assert_eq!(st.user_comment_state(1), BlobState::Absent);
         // Hash only: unsynchronized until fetched.
+        let long = sha(b"long comment");
         st.update_user(proto::UserState {
-            comment_hash: Some(vec![1, 2]),
+            comment_hash: Some(long.clone()),
             ..user_state(1)
         });
         assert_eq!(st.user_comment_state(1), BlobState::Unsynchronized);
-        assert_eq!(st.user_blobs[&1].comment_hash.as_deref(), Some("0102"));
+        assert_eq!(st.user_blobs[&1].comment.hash, Some(hex_lower(&long)));
         // Blob reply.
         st.update_user(proto::UserState {
             comment: Some("long comment".into()),
@@ -661,7 +701,7 @@ mod plugin_host_state_tests {
         );
         // Same hash again keeps it fetched; a new hash invalidates.
         st.update_user(proto::UserState {
-            comment_hash: Some(vec![1, 2]),
+            comment_hash: Some(long.clone()),
             ..user_state(1)
         });
         assert!(matches!(st.user_comment_state(1), BlobState::Known(_)));
@@ -683,7 +723,7 @@ mod plugin_host_state_tests {
             ..user_state(1)
         });
         assert_eq!(st.user_comment_state(1), BlobState::Absent);
-        assert_eq!(st.user_blobs[&1].comment_hash, None);
+        assert_eq!(st.user_blobs[&1].comment.hash, None);
         // Empty hash clears too.
         st.update_user(proto::UserState {
             comment_hash: Some(vec![9]),
@@ -712,10 +752,10 @@ mod plugin_host_state_tests {
             ..user_state(2)
         });
         assert_eq!(
-            up,
-            AvatarUpdate {
+            up.texture,
+            BlobUpdate {
                 changed: true,
-                bytes_changed: false
+                content_changed: false
             }
         );
         assert_eq!(
@@ -725,20 +765,20 @@ mod plugin_host_state_tests {
         assert!(st.user_texture(2).is_none());
 
         // Blob reply: bytes cached, the avatar itself did not change.
-        st.user_blobs.get_mut(&2).unwrap().texture_requested = true;
+        st.user_blobs.get_mut(&2).unwrap().texture.requested = true;
         let up = st.update_user(proto::UserState {
             texture: Some(bytes.clone()),
             ..user_state(2)
         });
         assert_eq!(
-            up,
-            AvatarUpdate {
+            up.texture,
+            BlobUpdate {
                 changed: false,
-                bytes_changed: true
+                content_changed: true
             }
         );
         assert_eq!(st.user_texture(2).as_deref(), Some(&bytes[..]));
-        assert!(!st.user_blobs[&2].texture_requested);
+        assert!(!st.user_blobs[&2].texture.requested);
         assert_eq!(
             st.users[&2].texture_hash.as_deref(),
             Some(hex_lower(&hash).as_str())
@@ -749,7 +789,7 @@ mod plugin_host_state_tests {
             texture_hash: Some(hash.clone()),
             ..user_state(2)
         });
-        assert_eq!(up, AvatarUpdate::default());
+        assert_eq!(up.texture, BlobUpdate::default());
         assert!(st.user_texture(2).is_some());
 
         // A new avatar drops the stale bytes.
@@ -758,10 +798,10 @@ mod plugin_host_state_tests {
             ..user_state(2)
         });
         assert_eq!(
-            up,
-            AvatarUpdate {
+            up.texture,
+            BlobUpdate {
                 changed: true,
-                bytes_changed: true
+                content_changed: true
             }
         );
         assert!(st.user_texture(2).is_none());
@@ -773,10 +813,10 @@ mod plugin_host_state_tests {
             ..user_state(2)
         });
         assert_eq!(
-            up,
-            AvatarUpdate {
+            up.texture,
+            BlobUpdate {
                 changed: true,
-                bytes_changed: true
+                content_changed: true
             }
         );
         assert_eq!(
@@ -790,10 +830,10 @@ mod plugin_host_state_tests {
             ..user_state(2)
         });
         assert_eq!(
-            up,
-            AvatarUpdate {
+            up.texture,
+            BlobUpdate {
                 changed: true,
-                bytes_changed: true
+                content_changed: true
             }
         );
         assert!(st.users[&2].texture_hash.is_none());
@@ -811,18 +851,18 @@ mod plugin_host_state_tests {
         let u = snap.user(2).unwrap();
         assert!(u.texture_known);
         assert_eq!(u.texture_hash.as_deref(), Some("ff"));
-        assert!(!st.user_blobs[&2].texture_fetched);
+        assert!(st.user_blobs[&2].texture.content.is_none());
         st.update_user(proto::UserState {
             texture: Some(vec![1, 2, 3]),
             ..user_state(2)
         });
-        assert!(st.user_blobs[&2].texture_fetched);
+        assert!(st.user_blobs[&2].texture.content.is_some());
 
         st.update_channel(proto::ChannelState {
             channel_id: Some(5),
             parent: Some(0),
             name: Some("c".into()),
-            description_hash: Some(vec![0xaa]),
+            description_hash: Some(sha(b"desc")),
             ..Default::default()
         });
         assert_eq!(st.channel_description_state(5), BlobState::Unsynchronized);
@@ -837,8 +877,8 @@ mod plugin_host_state_tests {
         );
         let snap = st.to_conn_snapshot();
         assert_eq!(
-            snap.channel(5).unwrap().description_hash.as_deref(),
-            Some("aa")
+            snap.channel(5).unwrap().description_hash,
+            Some(hex_lower(&sha(b"desc")))
         );
         st.remove_channel(5);
         assert!(!st.channel_blobs.contains_key(&5));

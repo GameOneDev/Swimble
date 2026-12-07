@@ -430,7 +430,7 @@ private struct ChatHeaderView: View {
             Divider()
 
             ScrollView(.vertical, showsIndicators: true) {
-                RichDescriptionView(rawHtml: ch.description, accentTint: store.accentTint)
+                LazyRichDescriptionView(rawHtml: store.channelDescription(for: ch), accentTint: store.accentTint)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -469,8 +469,8 @@ private struct ChatHeaderView: View {
             let cid = store.selectedChannelId ?? store.myChannelId
             if let channelId = cid,
                let ch = store.channels.first(where: { $0.id == channelId }),
-               !ch.description.isEmpty {
-                let hasImages = containsImages(ch.description)
+               ch.descriptionHash != nil {
+                let hasImages = store.cachedDescription(for: ch).map(containsImages) ?? false
                 Button(action: { showChannelDescPopover.toggle() }) {
                     Image(systemName: hasImages ? "photo.badge.checkmark" : "info.circle")
                         .font(.system(size: 13, weight: .semibold))

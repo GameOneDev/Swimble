@@ -28,6 +28,8 @@ private final class StoreEventHandler: MumbleEventHandler, @unchecked Sendable {
     func onConnectionError(kind: ConnectionErrorKind, message: String) { store?.onConnectionError(kind: kind, message: message) }
     func onCommandFailed(command: String, reason: String) { store?.onCommandFailed(command: command, reason: reason) }
     func onUserTextureChanged(sessionId: UInt32) { store?.onUserTextureChanged(sessionId: sessionId) }
+    func onUserCommentChanged(sessionId: UInt32) { store?.onUserCommentChanged(sessionId: sessionId) }
+    func onChannelDescriptionChanged(channelId: UInt32) { store?.onChannelDescriptionChanged(channelId: channelId) }
 }
 
 /// Identifies the current connection attempt/session. Callbacks capture the value
@@ -126,45 +128,64 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     }
     public var pendingTargetChannelPath: [String]? = nil
 
-    // Avatars: like Mumble, only fetched for users actually shown (`avatarData(for:)`).
-    /// Fetched avatar bytes by session; observed, so a row updates when its avatar arrives.
-    private var avatarBytes: [UInt32: Data] = [:]
-    /// The texture hash each entry in `avatarBytes` belongs to.
-    @ObservationIgnored private var avatarHashes: [UInt32: String] = [:]
-    /// Sessions with a fetch scheduled for after the current view update.
-    @ObservationIgnored private var avatarLoadsScheduled: Set<UInt32> = []
+    // Avatars, comments and channel descriptions: like Mumble, only fetched for what a
+    // view actually shows. Each cache is observed on its own, so content arriving for
+    // one row only updates the views reading it.
+    public let avatars = BlobCache<UInt32, Data>()
+    public let comments = BlobCache<UInt32, String>()
+    public let descriptions = BlobCache<UInt32, String>()
 
-    /// The avatar bytes of `user`, or `nil` while they are not here yet: the first call
-    /// asks the server for them, and views reading this update when they arrive.
+    /// The avatar bytes of `user`, or `nil` while they are not here yet (the first
+    /// call asks the server for them).
     public func avatarData(for user: UserInfo) -> Data? {
-        let session = user.sessionId
-        let cached = avatarBytes[session]
-        guard let hash = user.textureHash else { return nil }
-        if let cached, avatarHashes[session] == hash { return cached }
-        // Not from inside a view update: load right after it.
-        if avatarLoadsScheduled.insert(session).inserted {
-            Task { @MainActor [weak self] in self?.loadAvatar(session: session) }
-        }
-        return nil
+        avatars.value(for: user.sessionId, hash: user.textureHash, fetch: fetchAvatar)
     }
 
-    /// Read the cached bytes from Rust (which sends a `RequestBlob` once if needed;
-    /// `onUserTextureChanged` brings us back when they arrive).
-    private func loadAvatar(session: UInt32) {
-        avatarLoadsScheduled.remove(session)
-        guard let client, let hash = users.first(where: { $0.sessionId == session })?.textureHash else {
-            dropAvatar(session: session)
-            return
-        }
-        if let data = client.userTexture(sessionId: session) {
-            avatarHashes[session] = hash
-            if avatarBytes[session] != data { avatarBytes[session] = data }
+    /// The comment HTML of `user`, or `nil` while it is not here yet (the first call
+    /// asks the server for it). `user.commentHash != nil` tells whether there is one.
+    public func comment(for user: UserInfo) -> String? {
+        comments.value(for: user.sessionId, hash: user.commentHash, fetch: fetchComment)
+    }
+
+    /// The description HTML of `channel`, or `nil` while it is not here yet (the first
+    /// call asks the server for it). `channel.descriptionHash != nil` tells whether
+    /// there is one.
+    public func channelDescription(for channel: ChannelInfo) -> String? {
+        descriptions.value(for: channel.id, hash: channel.descriptionHash, fetch: fetchDescription)
+    }
+
+    /// The description of `channel` if it was already fetched; never asks the server.
+    public func cachedDescription(for channel: ChannelInfo) -> String? {
+        descriptions.cachedValue(for: channel.id, hash: channel.descriptionHash)
+    }
+
+    /// The comment of `user` if it was already fetched; never asks the server.
+    public func cachedComment(for user: UserInfo) -> String? {
+        comments.cachedValue(for: user.sessionId, hash: user.commentHash)
+    }
+
+    private var fetchAvatar: BlobCache<UInt32, Data>.Fetch {
+        { [weak self] session in
+            guard let self, let client = self.client,
+                  let hash = self.users.first(where: { $0.sessionId == session })?.textureHash else { return (nil, nil) }
+            return (hash, client.userTexture(sessionId: session))
         }
     }
 
-    private func dropAvatar(session: UInt32) {
-        avatarHashes[session] = nil
-        if avatarBytes[session] != nil { avatarBytes[session] = nil }
+    private var fetchComment: BlobCache<UInt32, String>.Fetch {
+        { [weak self] session in
+            guard let self, let client = self.client,
+                  let hash = self.users.first(where: { $0.sessionId == session })?.commentHash else { return (nil, nil) }
+            return (hash, client.userComment(sessionId: session))
+        }
+    }
+
+    private var fetchDescription: BlobCache<UInt32, String>.Fetch {
+        { [weak self] channelId in
+            guard let self, let client = self.client,
+                  let hash = self.channels.first(where: { $0.id == channelId })?.descriptionHash else { return (nil, nil) }
+            return (hash, client.channelDescription(channelId: channelId))
+        }
     }
 
     // Chat Activity Stream
@@ -487,9 +508,9 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     /// Numeric session/channel IDs only mean something inside one connection, so every
     /// map keyed by them is dropped at a session boundary (a new server reuses the IDs).
     private func resetSessionScopedState() {
-        avatarBytes.removeAll()
-        avatarHashes.removeAll()
-        avatarLoadsScheduled.removeAll()
+        avatars.removeAll()
+        comments.removeAll()
+        descriptions.removeAll()
         userVolumes.removeAll()
         userLocalMutes.removeAll()
         ignoredTextMessageUsers.removeAll()
@@ -1804,7 +1825,23 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         let epoch = connectionEpoch.value
         Task { @MainActor [weak self] in
             guard let self = self, epoch == self.connectionEpoch.value else { return }
-            self.loadAvatar(session: sessionId)
+            self.avatars.load(sessionId, fetch: self.fetchAvatar)
+        }
+    }
+
+    nonisolated public func onUserCommentChanged(sessionId: UInt32) {
+        let epoch = connectionEpoch.value
+        Task { @MainActor [weak self] in
+            guard let self = self, epoch == self.connectionEpoch.value else { return }
+            self.comments.load(sessionId, fetch: self.fetchComment)
+        }
+    }
+
+    nonisolated public func onChannelDescriptionChanged(channelId: UInt32) {
+        let epoch = connectionEpoch.value
+        Task { @MainActor [weak self] in
+            guard let self = self, epoch == self.connectionEpoch.value else { return }
+            self.descriptions.load(channelId, fetch: self.fetchDescription)
         }
     }
 

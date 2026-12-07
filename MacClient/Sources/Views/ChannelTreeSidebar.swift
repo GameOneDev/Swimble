@@ -15,7 +15,8 @@ public struct ChannelTreeSidebar: View {
         guard !searchText.isEmpty else { return [] }
         return store.channels.filter {
             $0.name.localizedStandardContains(searchText) ||
-            $0.description.localizedStandardContains(searchText)
+            // Only descriptions already fetched can match (they load on demand).
+            (store.cachedDescription(for: $0)?.localizedStandardContains(searchText) ?? false)
         }
     }
 
@@ -23,7 +24,7 @@ public struct ChannelTreeSidebar: View {
         guard !searchText.isEmpty else { return [] }
         return store.users.filter {
             $0.name.localizedStandardContains(searchText) ||
-            ($0.comment?.localizedStandardContains(searchText) ?? false)
+            (store.cachedComment(for: $0)?.localizedStandardContains(searchText) ?? false)
         }
     }
 
@@ -255,7 +256,7 @@ struct SearchChannelRow: View {
             Divider()
 
             ScrollView(.vertical, showsIndicators: true) {
-                RichDescriptionView(rawHtml: channel.description, accentTint: store.accentTint)
+                LazyRichDescriptionView(rawHtml: store.channelDescription(for: channel), accentTint: store.accentTint)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -297,8 +298,9 @@ struct SearchChannelRow: View {
                     .help("Unlocked channel: You have permission to enter")
             }
 
-            if !channel.description.isEmpty {
-                let hasImages = containsImages(channel.description)
+            if channel.descriptionHash != nil {
+                // Decided once the description was fetched (opening it fetches it).
+                let hasImages = store.cachedDescription(for: channel).map(containsImages) ?? false
                 Button(action: {
                     isPinnedOpen = true
                     showDescriptionPopover.toggle()
@@ -345,7 +347,7 @@ struct SearchChannelRow: View {
             isHoveringRow = hovering
             hoverTask?.cancel()
             if hovering {
-                guard !channel.description.isEmpty else { return }
+                guard channel.descriptionHash != nil else { return }
                 hoverTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(1200))
                     if !Task.isCancelled && isHoveringRow {
