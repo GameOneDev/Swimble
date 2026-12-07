@@ -37,6 +37,15 @@ final class PluginLogicTests: XCTestCase {
         XCTAssertEqual(trees[PluginSlotKey(pluginKey: "a", slot: "hud:1")]?.json, "4")
     }
 
+    func testSlotEntriesSortByPluginNameThenKey() {
+        func entry(_ plugin: String) -> PluginSlotEntry {
+            PluginSlotEntry(key: PluginSlotKey(pluginKey: plugin, slot: "hud:1"), tree: UiTree(slot: "hud:1", json: ""), document: nil, revision: 0)
+        }
+        let names = ["x": "Plugin 10", "y": "Plugin 2"]
+        let sorted = PluginSlotEntry.sorted([entry("x"), entry("zz"), entry("y")], names: names)
+        XCTAssertEqual(sorted.map(\.key.pluginKey), ["y", "x", "zz"], "display names in Finder order; unknown plugins sort by key")
+    }
+
     // MARK: Shortcut mapping
 
     func testShortcutBindingsJSONListsEveryDeclaredAction() throws {

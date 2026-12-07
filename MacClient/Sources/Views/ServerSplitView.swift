@@ -22,7 +22,7 @@ public struct ServerSplitView: View {
     /// Whether every `status` tree is display-only (no controls, links or menus).
     private var statusSlotIsPassive: Bool {
         PluginCenter.shared.trees(forSlot: "status").allSatisfy { entry in
-            SUIDocumentCache.shared.document(for: entry.tree)?.root.containsInteractive != true
+            entry.document?.root.containsInteractive != true
         }
     }
 

@@ -122,8 +122,8 @@ struct PluginWindowContent: View {
     let windowID: PluginWindowID
 
     var body: some View {
-        if let tree = PluginCenter.shared.tree(pluginKey: windowID.pluginKey, slot: windowID.slot) {
-            SUIRenderer(tree: tree, pluginId: windowID.pluginKey, slot: windowID.slot)
+        if let entry = PluginCenter.shared.entry(pluginKey: windowID.pluginKey, slot: windowID.slot) {
+            SUIRenderer(entry: entry)
                 .id(PluginSlotKey(pluginKey: windowID.pluginKey, slot: windowID.slot))
         } else {
             ContentUnavailableView("Nothing to Show", systemImage: "puzzlepiece.extension",

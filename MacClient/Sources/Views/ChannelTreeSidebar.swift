@@ -298,16 +298,17 @@ struct SearchChannelRow: View {
             }
 
             if !channel.description.isEmpty {
+                let hasImages = containsImages(channel.description)
                 Button(action: {
                     isPinnedOpen = true
                     showDescriptionPopover.toggle()
                 }) {
-                    Image(systemName: containsImages(channel.description) ? "photo.on.rectangle.angled" : "info.circle")
+                    Image(systemName: hasImages ? "photo.on.rectangle.angled" : "info.circle")
                         .font(.caption2)
-                        .foregroundStyle(containsImages(channel.description) ? store.accentTint : Color.secondary)
+                        .foregroundStyle(hasImages ? store.accentTint : Color.secondary)
                 }
                 .buttonStyle(.plain)
-                .help(containsImages(channel.description) ? "Channel Description (Contains Images)" : "Channel Description")
+                .help(hasImages ? "Channel Description (Contains Images)" : "Channel Description")
             }
 
             Spacer()

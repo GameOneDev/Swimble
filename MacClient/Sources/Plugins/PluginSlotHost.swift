@@ -7,8 +7,8 @@ struct PluginSlotHost: View {
     let slot: String
 
     var body: some View {
-        if let tree = PluginCenter.shared.tree(pluginKey: pluginKey, slot: slot) {
-            SUIRenderer(tree: tree, pluginId: pluginKey, slot: slot)
+        if let entry = PluginCenter.shared.entry(pluginKey: pluginKey, slot: slot) {
+            SUIRenderer(entry: entry)
                 .id(PluginSlotKey(pluginKey: pluginKey, slot: slot))
         }
     }
@@ -35,7 +35,7 @@ struct PluginSlotStack: View {
 
     private func content(_ entries: [PluginSlotEntry]) -> some View {
         ForEach(entries) { entry in
-            SUIRenderer(tree: entry.tree, pluginId: entry.key.pluginKey, slot: entry.key.slot)
+            SUIRenderer(entry: entry)
         }
     }
 }

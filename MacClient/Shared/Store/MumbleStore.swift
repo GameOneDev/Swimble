@@ -96,24 +96,63 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     public var aclChannelId: UInt32?
     private var requestedPermissions: Set<UInt32> = []
 
-    public func isListening(to id: UInt32) -> Bool { users.first { $0.sessionId == mySessionId }?.listeningChannels.contains(id) == true }
+    public func isListening(to id: UInt32) -> Bool { myListeningChannels.contains(id) }
     public func displayName(_ user: UserInfo) -> String { ClientPreferences.shared.displayName(user) }
     // Channel & User Tree
     public var channels: [ChannelInfo] = []
     public var channelTree: [ChannelTreeNode] = []
     private var channelUserCounts: [UInt32: Int] = [:]
     public var previouslyLockedChannelIds: Set<UInt32> = []
-    public var users: [UserInfo] = []
+    public var users: [UserInfo] = [] {
+        didSet { refreshSelfState() }
+    }
     public var selectedChannelId: UInt32? = nil
-    public var mySessionId: UInt32? = nil
+    public var mySessionId: UInt32? = nil {
+        didSet { refreshSelfState() }
+    }
+    /// Our own channel and listened channels, cached from `users`/`mySessionId` and only
+    /// written when they change, so views reading them don't depend on every `users` write
+    /// (talk state, other users' updates).
+    public private(set) var myChannelId: UInt32? = nil
+    public private(set) var myListeningChannels: Set<UInt32> = []
+
+    private func refreshSelfState() {
+        let me = mySessionId.flatMap { myId in users.first(where: { $0.sessionId == myId }) }
+        let channelId = me?.channelId
+        if channelId != myChannelId { myChannelId = channelId }
+        let listening = Set(me?.listeningChannels ?? [])
+        if listening != myListeningChannels { myListeningChannels = listening }
+    }
     public var pendingTargetChannelPath: [String]? = nil
 
     // Chat Activity Stream
     public var chatMessages: [ChatMessage] = [] {
         didSet {
+            syncChatIds()
             let requested = Self.platform.settings.maxChatBlockCount
             let limit = requested > 0 ? min(requested, 10000) : 10000
             if chatMessages.count > limit { chatMessages.removeFirst(chatMessages.count - limit) }
+            syncChatIds()
+        }
+    }
+    /// Stable identity for each `chatMessages` entry (same indices), so list rows
+    /// keep their identity when old messages are trimmed from the front.
+    @ObservationIgnored private var chatIds: [UInt64] = []
+    @ObservationIgnored private var nextChatId: UInt64 = 0
+    /// `chatMessages` paired with stable ids, for `ForEach`. Reading it tracks `chatMessages`.
+    public var chatEntries: ChatEntries { ChatEntries(ids: chatIds, messages: chatMessages) }
+
+    /// Messages are only appended at the end and removed from the front (or edited in
+    /// place, which keeps the count), so new messages get fresh ids at the end and
+    /// removed ones drop their ids from the front. Idempotent.
+    private func syncChatIds() {
+        if chatIds.count < chatMessages.count {
+            for _ in chatIds.count..<chatMessages.count {
+                nextChatId &+= 1
+                chatIds.append(nextChatId)
+            }
+        } else if chatIds.count > chatMessages.count {
+            chatIds.removeFirst(chatIds.count - chatMessages.count)
         }
     }
     /// Plugin message cards (`swimble.chat` `post_card`) by the timestamp of
@@ -201,11 +240,6 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     public var autoReconnectOnLaunch: Bool {
         get { Self.platform.settings.autoConnectLastUsedServer }
         set { Self.platform.settings.autoConnectLastUsedServer = newValue; Self.platform.settings.saveToUserDefaults() }
-    }
-
-    public var myChannelId: UInt32? {
-        guard let myId = mySessionId, let me = users.first(where: { $0.sessionId == myId }) else { return nil }
-        return me.channelId
     }
 
     // System Event & Channel Move Tracking
@@ -304,8 +338,10 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 if let myId = self.mySessionId, let idx = self.users.firstIndex(where: { $0.sessionId == myId }) {
+                    let state: TalkingState = transmitting ? (self.isWhispering ? .whisper : .talking) : .passive
+                    guard self.users[idx].isTalking != transmitting || self.users[idx].talkingState != state else { return }
                     self.users[idx].isTalking = transmitting
-                    self.users[idx].talkingState = transmitting ? (self.isWhispering ? .whisper : .talking) : .passive
+                    self.users[idx].talkingState = state
                     self.updateTreeUser(self.users[idx])
                 }
             }
@@ -1608,6 +1644,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         Task { @MainActor [weak self] in
             guard let self = self, epoch == self.connectionEpoch.value else { return }
             if let idx = self.users.firstIndex(where: { $0.sessionId == sessionId }) {
+                guard self.users[idx].isTalking != isTalking || self.users[idx].talkingState != talkingState else { return }
                 let wasWhispering = self.users[idx].talkingState == .whisper
                 self.users[idx].isTalking = isTalking
                 self.users[idx].talkingState = talkingState
@@ -1761,4 +1798,22 @@ extension RegisteredUser: Identifiable {
 
 extension BanEntryInfo: Identifiable {
     public var id: String { "\(ip)/\(mask)-\(hash)-\(start)" }
+}
+
+/// A chat message with a stable identity (see `MumbleStore.chatEntries`).
+public struct ChatEntry: Identifiable {
+    public let id: UInt64
+    public let message: ChatMessage
+}
+
+/// `chatMessages` paired with their stable ids, without copying either array.
+public struct ChatEntries: RandomAccessCollection {
+    let ids: [UInt64]
+    let messages: [ChatMessage]
+
+    public var startIndex: Int { 0 }
+    public var endIndex: Int { messages.count }
+    public subscript(position: Int) -> ChatEntry {
+        ChatEntry(id: ids[position], message: messages[position])
+    }
 }

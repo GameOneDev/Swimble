@@ -28,8 +28,13 @@ public final class PluginCenter {
     public var lastError: String?
 
     public private(set) var plugins: [PluginInfo] = []
-    /// Every stored `sui/1` tree, keyed by plugin and slot.
-    public private(set) var uiTrees: [PluginSlotKey: UiTree] = [:]
+    /// Every stored `sui/1` tree, indexed by slot. Each slot's entries live in
+    /// their own observable object, so a view reading one slot is not
+    /// invalidated by tree updates in other slots; this dictionary itself only
+    /// changes when a slot is first used.
+    public private(set) var slotTrees: [String: PluginSlotTrees] = [:]
+    /// Bumped for every stored tree (`PluginSlotEntry.revision`).
+    @ObservationIgnored private var treeRevision: UInt64 = 0
     /// Native settings schemas (`swimble.settings`) per plugin key.
     public private(set) var settingsSchemas: [String: PluginSettingsSchema] = [:]
     /// Declared shortcut actions per plugin key (bindings live in GlobalPTT).
@@ -132,7 +137,7 @@ public final class PluginCenter {
         guard let manager else { return }
         for info in plugins where info.loaded {
             for tree in manager.uiSnapshot(pluginKey: info.key) {
-                uiTrees[PluginSlotKey(pluginKey: info.key, slot: tree.slot)] = tree
+                storeTree(PluginSlotKey(pluginKey: info.key, slot: tree.slot), json: tree.json)
             }
         }
     }
@@ -176,7 +181,7 @@ public final class PluginCenter {
     }
 
     public func hasSettingsPage(_ key: String) -> Bool {
-        uiTrees[PluginSlotKey(pluginKey: key, slot: "settings")] != nil || !(settingsSchemas[key]?.fields.isEmpty ?? true)
+        tree(pluginKey: key, slot: "settings") != nil || !(settingsSchemas[key]?.fields.isEmpty ?? true)
     }
 
     func refreshPlugins() {
@@ -190,7 +195,12 @@ public final class PluginCenter {
         let known = Set(plugins.map(\.key))
         // State of plugins that are gone (removed records) is dropped here;
         // disabled plugins clear their trees through the delegate.
-        uiTrees = uiTrees.filter { known.contains($0.key.pluginKey) }
+        // Display names may have changed too: re-sort, touching only slots whose order changed.
+        let names = displayNames()
+        for trees in slotTrees.values {
+            let kept = PluginSlotEntry.sorted(trees.entries.filter { known.contains($0.key.pluginKey) }, names: names)
+            if kept.map(\.key) != trees.entries.map(\.key) { trees.entries = kept }
+        }
         windows = windows.filter { known.contains($0.key.pluginKey) }
         stageModes = stageModes.filter { windows[$0.key] != nil }
         stageHosts = stageHosts.filter { windows[$0.key] != nil }
@@ -328,15 +338,53 @@ public final class PluginCenter {
 
     // MARK: UI trees
 
+    /// One plugin's tree for `slot` with its parsed document.
+    public func entry(pluginKey: String, slot: String) -> PluginSlotEntry? {
+        trees(forSlot: slot).first { $0.key.pluginKey == pluginKey }
+    }
+
     public func tree(pluginKey: String, slot: String) -> UiTree? {
-        uiTrees[PluginSlotKey(pluginKey: pluginKey, slot: slot)]
+        entry(pluginKey: pluginKey, slot: slot)?.tree
     }
 
     /// Every plugin's tree for `slot` (e.g. `hud:3`, `user_menu`), ordered by plugin name.
+    /// Reading it only observes that slot.
     public func trees(forSlot slot: String) -> [PluginSlotEntry] {
-        uiTrees.filter { $0.key.slot == slot }
-            .map { PluginSlotEntry(key: $0.key, tree: $0.value) }
-            .sorted { displayName(for: $0.key.pluginKey).localizedStandardCompare(displayName(for: $1.key.pluginKey)) == .orderedAscending }
+        slotTrees[slot]?.entries ?? []
+    }
+
+    private func displayNames() -> [String: String] {
+        Dictionary(plugins.map { ($0.key, $0.name) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Store (non-empty `json`) or remove (`nil`) one tree, parsing it once
+    /// here. Unchanged JSON leaves the slot untouched.
+    private func storeTree(_ key: PluginSlotKey, json: String?) {
+        let trees: PluginSlotTrees
+        if let existing = slotTrees[key.slot] {
+            trees = existing
+        } else {
+            guard json != nil else { return }
+            trees = PluginSlotTrees()
+            slotTrees[key.slot] = trees
+        }
+        var entries = trees.entries
+        let index = entries.firstIndex { $0.key == key }
+        if let json {
+            if let index, entries[index].tree.json == json { return }
+            treeRevision &+= 1
+            let entry = PluginSlotEntry(key: key, tree: UiTree(slot: key.slot, json: json),
+                                        document: SUIDocument.parse(json), revision: treeRevision)
+            if let index {
+                entries[index] = entry
+            } else {
+                entries = PluginSlotEntry.sorted(entries + [entry], names: displayNames())
+            }
+        } else {
+            guard let index else { return }
+            entries.remove(at: index)
+        }
+        trees.entries = entries
     }
 
     /// Forward a `sui/1` interaction (`{"slot","node","action","value","context"}`).
@@ -347,11 +395,11 @@ public final class PluginCenter {
     func treeChanged(pluginKey: String, slot: String, json: String) {
         let key = PluginSlotKey(pluginKey: pluginKey, slot: slot)
         if json.isEmpty {
-            uiTrees.removeValue(forKey: key)
+            storeTree(key, json: nil)
             // A window whose tree is gone (plugin disabled) closes too.
             if let windowId = key.windowId { closeWindow(pluginKey: pluginKey, windowId: windowId) }
         } else {
-            uiTrees[key] = UiTree(slot: slot, json: json)
+            storeTree(key, json: json)
         }
     }
 
@@ -988,11 +1036,40 @@ public struct PluginSlotKey: Hashable, Sendable, CustomStringConvertible {
     public var description: String { "\(pluginKey)/\(slot)" }
 }
 
-/// One plugin's tree in a shared slot.
+/// One plugin's tree in a shared slot, parsed once when it arrived.
 public struct PluginSlotEntry: Identifiable, Hashable, Sendable {
     public let key: PluginSlotKey
     public let tree: UiTree
+    /// `nil` when the JSON is not a valid `sui/1` document.
+    public let document: SUIDocument?
+    /// Changes whenever this entry's tree does (unique across all trees).
+    public let revision: UInt64
     public var id: PluginSlotKey { key }
+
+    public static func == (lhs: PluginSlotEntry, rhs: PluginSlotEntry) -> Bool {
+        lhs.key == rhs.key && lhs.revision == rhs.revision
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(key)
+        hasher.combine(revision)
+    }
+
+    /// Ordered by plugin display name (`names`, falling back to the key).
+    static func sorted(_ entries: [PluginSlotEntry], names: [String: String]) -> [PluginSlotEntry] {
+        entries.sorted {
+            (names[$0.key.pluginKey] ?? $0.key.pluginKey)
+                .localizedStandardCompare(names[$1.key.pluginKey] ?? $1.key.pluginKey) == .orderedAscending
+        }
+    }
+}
+
+/// The trees of one slot (`PluginCenter.slotTrees`), observed separately per slot.
+@Observable
+@MainActor
+public final class PluginSlotTrees {
+    /// Sorted by plugin display name.
+    public internal(set) var entries: [PluginSlotEntry] = []
 }
 
 /// Where a plugin flow was started, so its sheet appears in that window.

@@ -32,7 +32,10 @@ enum SUIAppearance: Hashable, Sendable {
 /// `{"slot","node","action","value","context"}`. The plugin confirms or
 /// reverts by updating the tree; any new tree drops the optimistic values.
 struct SUIRenderer: View {
-    let tree: UiTree
+    /// Parsed once by `PluginCenter` when the tree arrived.
+    let document: SUIDocument?
+    /// `PluginSlotEntry.revision`: changes with every new tree.
+    let revision: UInt64
     let pluginId: String
     let slot: String
     /// Extra event context (`conn`, `session`, `channel`, `for`).
@@ -41,14 +44,15 @@ struct SUIRenderer: View {
 
     @State private var state = SUIControlState()
 
-    init(tree: UiTree, pluginId: String, slot: String) {
-        self.init(tree: tree, pluginId: pluginId, slot: slot, context: [:], appearance: .automatic)
+    init(entry: PluginSlotEntry) {
+        self.init(entry: entry, context: [:], appearance: .automatic)
     }
 
-    init(tree: UiTree, pluginId: String, slot: String, context: [String: PluginJSON], appearance: SUIAppearance = .automatic) {
-        self.tree = tree
-        self.pluginId = pluginId
-        self.slot = slot
+    init(entry: PluginSlotEntry, context: [String: PluginJSON], appearance: SUIAppearance = .automatic) {
+        self.document = entry.document
+        self.revision = entry.revision
+        self.pluginId = entry.key.pluginKey
+        self.slot = entry.key.slot
         self.context = context
         self.appearance = appearance
     }
@@ -60,9 +64,9 @@ struct SUIRenderer: View {
     }
 
     var body: some View {
-        if let document = SUIDocumentCache.shared.document(for: tree) {
+        if let document {
             SUINodeView(node: document.root, env: environment)
-                .onChange(of: tree.json) { _, _ in state.treeChanged() }
+                .onChange(of: revision) { _, _ in state.treeChanged() }
         }
     }
 }
@@ -821,7 +825,7 @@ struct PluginDecorationsView: View {
                 : SUIEvent.context(conn: conn, channel: target, target: Int(target))
             HStack(spacing: 3) {
                 ForEach(entries) { entry in
-                    if let document = SUIDocumentCache.shared.document(for: entry.tree) {
+                    if let document = entry.document {
                         ForEach(SUIDecorations.nodes(in: document, conn: conn, target: Int(target))) { node in
                             SUINodeRenderer(node: node, pluginId: entry.key.pluginKey, slot: slot, context: context, appearance: .compact)
                         }
@@ -842,7 +846,7 @@ struct PluginOverlayContributionsView: View {
     static func entries(store: MumbleStore, placement: String) -> [PluginSlotEntry] {
         let conn = store.pluginConnection
         return PluginCenter.shared.trees(forSlot: "overlay").filter { entry in
-            guard let document = SUIDocumentCache.shared.document(for: entry.tree) else { return false }
+            guard let document = entry.document else { return false }
             return SUIDecorations.overlayMatches(document, conn: conn, placement: placement)
         }
     }
@@ -853,7 +857,7 @@ struct PluginOverlayContributionsView: View {
             let context = store.pluginConnection.map { SUIEvent.context(conn: $0) } ?? [:]
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(entries) { entry in
-                    SUIRenderer(tree: entry.tree, pluginId: entry.key.pluginKey, slot: "overlay", context: context, appearance: .compact)
+                    SUIRenderer(entry: entry, context: context, appearance: .compact)
                 }
             }
             .padding(.horizontal, 8)
@@ -875,7 +879,7 @@ struct PluginOverlayUserBadges: View {
             let context = SUIEvent.context(conn: conn, session: session, target: Int(session))
             HStack(spacing: 3) {
                 ForEach(entries) { entry in
-                    if let document = SUIDocumentCache.shared.document(for: entry.tree) {
+                    if let document = entry.document {
                         ForEach(SUIDecorations.nodes(in: document, conn: conn, target: Int(session))) { node in
                             SUINodeRenderer(node: node, pluginId: entry.key.pluginKey, slot: "overlay", context: context, appearance: .compact)
                         }

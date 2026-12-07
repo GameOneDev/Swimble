@@ -444,32 +444,3 @@ final class SUIControlState {
         }
     }
 }
-
-// MARK: - Parse cache
-
-/// Parsed documents by JSON text, so rows rendering decorations do not
-/// re-parse the same tree on every update.
-@MainActor
-public final class SUIDocumentCache {
-    public static let shared = SUIDocumentCache()
-    private var documents: [String: SUIDocument] = [:]
-    private var failures: Set<String> = []
-    static let limit = 256
-
-    public func document(_ json: String) -> SUIDocument? {
-        if let cached = documents[json] { return cached }
-        if failures.contains(json) { return nil }
-        if documents.count + failures.count >= Self.limit {
-            documents.removeAll(keepingCapacity: true)
-            failures.removeAll(keepingCapacity: true)
-        }
-        guard let parsed = SUIDocument.parse(json) else {
-            failures.insert(json)
-            return nil
-        }
-        documents[json] = parsed
-        return parsed
-    }
-
-    public func document(for tree: UiTree) -> SUIDocument? { document(tree.json) }
-}

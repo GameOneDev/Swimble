@@ -341,15 +341,17 @@ final class SUIDecodingTests: XCTestCase {
         XCTAssertFalse(SUIDecorations.overlayMatches(bottomConn2, conn: nil, placement: "bottom"))
     }
 
-    // MARK: Cache and local state
+    // MARK: Slot entries and local state
 
-    @MainActor
-    func testDocumentCacheReturnsSameParse() {
-        let cache = SUIDocumentCache()
-        XCTAssertEqual(cache.document(hudExample), SUIDocument.parse(hudExample))
-        XCTAssertEqual(cache.document(hudExample), cache.document(for: UiTree(slot: "hud:1", json: hudExample)))
-        XCTAssertNil(cache.document("{}"))
-        XCTAssertNil(cache.document("{}"), "failures are cached too")
+    func testSlotEntryKeepsParseAndComparesByRevision() {
+        let key = PluginSlotKey(pluginKey: "p", slot: "hud:1")
+        let entry = PluginSlotEntry(key: key, tree: UiTree(slot: "hud:1", json: hudExample),
+                                    document: SUIDocument.parse(hudExample), revision: 1)
+        XCTAssertEqual(entry.document, SUIDocument.parse(hudExample))
+        let invalid = PluginSlotEntry(key: key, tree: UiTree(slot: "hud:1", json: "{}"), document: SUIDocument.parse("{}"), revision: 2)
+        XCTAssertNil(invalid.document)
+        XCTAssertNotEqual(entry, invalid, "a new revision is a new entry")
+        XCTAssertEqual(invalid, PluginSlotEntry(key: key, tree: UiTree(slot: "hud:1", json: "{}"), document: nil, revision: 2))
     }
 
     @MainActor

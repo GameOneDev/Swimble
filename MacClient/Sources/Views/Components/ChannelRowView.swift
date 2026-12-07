@@ -28,10 +28,7 @@ public struct ChannelRowView: View {
     }
 
     private var isJoined: Bool {
-        if let myId = store.mySessionId, let me = store.users.first(where: { $0.sessionId == myId }) {
-            return me.channelId == channel.id
-        }
-        return false
+        store.myChannelId == channel.id
     }
 
     private var isSelected: Bool {
@@ -129,16 +126,17 @@ public struct ChannelRowView: View {
 
             // Description Badge with Rich Popover
             if !channel.description.isEmpty {
+                let hasImages = containsImages(channel.description)
                 Button(action: {
                     isPinnedOpen = true
                     showDescriptionPopover.toggle()
                 }) {
-                    Image(systemName: containsImages(channel.description) ? "photo.on.rectangle.angled" : "info.circle")
+                    Image(systemName: hasImages ? "photo.on.rectangle.angled" : "info.circle")
                         .font(.caption2)
-                        .foregroundStyle(containsImages(channel.description) ? store.accentTint : Color.secondary)
+                        .foregroundStyle(hasImages ? store.accentTint : Color.secondary)
                 }
                 .buttonStyle(.plain)
-                .help(containsImages(channel.description) ? "Channel Description (Contains Images)" : "Channel Description")
+                .help(hasImages ? "Channel Description (Contains Images)" : "Channel Description")
             }
 
             // Plugin badges/icons for this channel (`channel_decoration` slot).

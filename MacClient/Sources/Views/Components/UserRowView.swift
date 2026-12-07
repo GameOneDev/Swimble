@@ -54,7 +54,7 @@ public struct UserRowView: View {
 
     private var avatarImage: NSImage? {
         guard let tex = user.texture, !tex.isEmpty else { return nil }
-        return NSImage(data: tex)
+        return AvatarImageCache.image(for: tex)
     }
 
     @ViewBuilder
@@ -140,13 +140,14 @@ public struct UserRowView: View {
 
     @ViewBuilder
     private func commentButtonView(comment: String) -> some View {
+        let hasImages = containsImages(comment)
         Button(action: { showCommentPopover.toggle() }) {
-            Image(systemName: containsImages(comment) ? "photo.badge.bubble.fill" : "text.bubble.fill")
+            Image(systemName: hasImages ? "photo.badge.bubble.fill" : "text.bubble.fill")
                 .font(.caption2)
-                .foregroundStyle(containsImages(comment) ? store.accentTint : Color.blue.opacity(0.85))
+                .foregroundStyle(hasImages ? store.accentTint : Color.blue.opacity(0.85))
         }
         .buttonStyle(.plain)
-        .help(containsImages(comment) ? "View Comment & Images" : "Comment: \(comment)")
+        .help(hasImages ? "View Comment & Images" : "Comment: \(comment)")
         .popover(isPresented: $showCommentPopover, arrowEdge: .trailing) {
             commentPopoverContent(comment: comment)
         }
@@ -484,5 +485,19 @@ public struct UserRowView: View {
         if let pngData = rep.representation(using: .png, properties: [:]) {
             store.setAvatar(data: pngData)
         }
+    }
+}
+
+/// Decoded user avatars keyed by their texture bytes, so row re-renders don't
+/// decode the image again.
+private enum AvatarImageCache {
+    nonisolated(unsafe) static let cache = NSCache<NSData, NSImage>()
+
+    static func image(for data: Data) -> NSImage? {
+        let key = data as NSData
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let image = NSImage(data: data) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
     }
 }

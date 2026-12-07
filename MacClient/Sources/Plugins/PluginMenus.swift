@@ -12,7 +12,7 @@ enum PluginMenuProvider {
     /// Every plugin's items for `slot`, in plugin-name order (plugins with no items are skipped).
     static func sections(slot: String) -> [PluginMenuSection] {
         PluginCenter.shared.trees(forSlot: slot).compactMap { entry in
-            guard let document = SUIDocumentCache.shared.document(for: entry.tree) else { return nil }
+            guard let document = entry.document else { return nil }
             let items = PluginMenuItem.items(from: document.root)
             guard !items.isEmpty else { return nil }
             return PluginMenuSection(pluginKey: entry.key.pluginKey,
