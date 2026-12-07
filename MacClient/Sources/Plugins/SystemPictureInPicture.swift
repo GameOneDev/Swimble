@@ -351,7 +351,7 @@ final class SystemPictureInPictureSession {
         // Start only once the source layer shows a frame: starting on an
         // empty layer gives a blank (or badly laid out) PiP window. The start
         // timeout still applies while waiting.
-        guard sourceView?.sampleBufferDisplayLayer.sampleBufferRenderer.copyDisplayedPixelBuffer() != nil else {
+        guard sourceView?.sampleBufferDisplayLayer.sampleBufferRenderer.displayedPixelBuffer() != nil else {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(50))
                 self?.possibleMayHaveChanged()
@@ -422,7 +422,7 @@ final class SystemPictureInPictureSession {
         Self.hideEmptyOverlay(in: content)
         if !loggedPiPTree {
             loggedPiPTree = true
-            let hasFrame = sourceView?.sampleBufferDisplayLayer.sampleBufferRenderer.copyDisplayedPixelBuffer() != nil
+            let hasFrame = sourceView?.sampleBufferDisplayLayer.sampleBufferRenderer.displayedPixelBuffer() != nil
             NSLog("Swimble PiP: source shows a frame: %@; PiP window views:\n%@",
                   hasFrame ? "yes" : "no", Self.describeTree(content) as NSString)
         }
