@@ -215,7 +215,8 @@ final class SystemPictureInPictureSession {
     private var pipFrameObserver: NSObjectProtocol?
     /// While PiP runs: keeps the source layer's geometry ours (see `enforceGeometry`).
     private var geometryTask: Task<Void, Never>?
-    private var loggedPiPTree = false
+    private var lastPiPTree = ""
+    private var pipTreeLogs = 0
     /// Once `startPictureInPicture()` was called, how long to wait for AVKit's
     /// didStart / failedToStart before giving up.
     private static let startedTimeout: Duration = .seconds(10)
@@ -410,11 +411,31 @@ final class SystemPictureInPictureSession {
         for sub in view.subviews { hideEmptyOverlay(in: sub) }
     }
 
+    /// Views of the PiP window with their layers (diagnostics).
     private static func describeTree(_ view: NSView, depth: Int = 0) -> String {
-        var line = String(repeating: "  ", count: depth)
-            + "\(type(of: view)) frame=\(view.frame) hidden=\(view.isHidden)\n"
+        let pad = String(repeating: "  ", count: depth)
+        var line = pad + "\(type(of: view)) frame=\(view.frame) hidden=\(view.isHidden)\n"
+        if let layer = view.layer { line += describeLayer(layer, depth: depth + 1, maxDepth: depth + 4) }
         for sub in view.subviews { line += describeTree(sub, depth: depth + 1) }
         return line
+    }
+
+    private static func describeLayer(_ layer: CALayer, depth: Int, maxDepth: Int) -> String {
+        let pad = String(repeating: "  ", count: depth)
+        var line = pad + "· \(type(of: layer)) bounds=\(layer.bounds) position=\(layer.position)"
+            + " anchor=\(layer.anchorPoint)"
+            + (CATransform3DIsIdentity(layer.transform) ? "" : " transform=\(layer.transform)")
+            + (layer.isHidden ? " hidden" : "") + "\n"
+        if depth < maxDepth {
+            for sub in layer.sublayers ?? [] { line += describeLayer(sub, depth: depth + 1, maxDepth: maxDepth) }
+        }
+        return line
+    }
+
+    /// The PiP window's views showing the copied source layer.
+    private static func copyViews(in view: NSView, into result: inout [NSView]) {
+        if String(describing: type(of: view)).contains("SampleBufferDisplayLayerHostView") { result.append(view) }
+        for sub in view.subviews { copyViews(in: sub, into: &result) }
     }
 
     /// Fit the source layer to the PiP window (the PiP window shows it 1:1)
@@ -422,11 +443,27 @@ final class SystemPictureInPictureSession {
     private func syncToPiPWindow() {
         guard !ended, started, let content = Self.pipContentView() else { return }
         Self.hideEmptyOverlay(in: content)
-        if !loggedPiPTree {
-            loggedPiPTree = true
+        // The view showing the copied source must fill the PiP window: AVKit
+        // re-lays it out around the video's own size when the stream's
+        // resolution changes, which leaves the picture off-centre.
+        var copies: [NSView] = []
+        Self.copyViews(in: content, into: &copies)
+        for view in copies {
+            guard let parent = view.superview, view.frame != parent.bounds else { continue }
+            NSLog("Swimble PiP: PiP video view moved to %@, restoring %@",
+                  NSStringFromRect(view.frame), NSStringFromRect(parent.bounds))
+            view.frame = parent.bounds
+        }
+        // Log the PiP window's layout whenever it changes (at most 20 times),
+        // to diagnose what macOS rearranges.
+        let tree = Self.describeTree(content)
+        if tree != lastPiPTree, pipTreeLogs < 20 {
+            lastPiPTree = tree
+            pipTreeLogs += 1
             let hasFrame = sourceView?.sampleBufferDisplayLayer.sampleBufferRenderer.displayedPixelBuffer() != nil
-            NSLog("Swimble PiP: source shows a frame: %@; PiP window views:\n%@",
-                  hasFrame ? "yes" : "no", Self.describeTree(content) as NSString)
+            let source = sourceView.map { "source view \(NSStringFromRect($0.frame)) in panel \(NSStringFromRect(panel?.frame ?? .zero))" } ?? "no source view"
+            NSLog("Swimble PiP: layout #%d, source shows a frame: %@, %@; PiP window:\n%@",
+                  pipTreeLogs, hasFrame ? "yes" : "no", source as NSString, tree as NSString)
         }
         let size = content.bounds.size
         if size.width > 1, size.height > 1, let panel, panel.frame.size != size {
@@ -479,10 +516,9 @@ final class SystemPictureInPictureSession {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard let self, !self.ended else { return }
-                if self.sourceView?.enforceGeometry() == true {
-                    // The overlay may have been rebuilt too.
-                    self.syncToPiPWindow()
-                }
+                self.sourceView?.enforceGeometry()
+                // Also keeps the PiP window's own views in place.
+                self.syncToPiPWindow()
             }
         }
         for delay in [0.1, 0.3, 0.8, 1.5] {
