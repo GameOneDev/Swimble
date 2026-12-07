@@ -5,6 +5,7 @@ use crate::{
     TalkingState, UserInfo, UserStatsInfo,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Blob bookkeeping for one user: Murmur sends long comments and avatars only
 /// as a SHA-1 hash until the client requests them (`RequestBlob`).
@@ -266,7 +267,7 @@ impl ClientState {
         self.channels.remove(&channel_id)
     }
 
-    pub fn update_user(&mut self, state: proto::UserState) -> UserInfo {
+    pub fn update_user(&mut self, state: proto::UserState) {
         let session = state.session.unwrap_or(0);
         let entry = self.users.entry(session).or_insert_with(|| UserInfo {
             session_id: session,
@@ -378,8 +379,6 @@ impl ClientState {
                 entry.texture = Some(texture);
             }
         }
-
-        entry.clone()
     }
 
     pub fn remove_user(&mut self, session: u32) -> Option<UserInfo> {
@@ -415,12 +414,12 @@ impl ClientState {
     /// Plugin-host view of this connection. `title`, `host` and `port` are
     /// left at their defaults for the caller to fill in.
     pub fn to_conn_snapshot(&self) -> ConnSnapshot {
-        let mut users: Vec<SnapUser> = self
+        let mut users: Vec<Arc<SnapUser>> = self
             .users
             .values()
             .map(|u| {
                 let blobs = self.user_blobs.get(&u.session_id);
-                SnapUser {
+                Arc::new(SnapUser {
                     session: u.session_id,
                     name: u.name.clone(),
                     channel_id: u.channel_id as i32,
@@ -440,33 +439,35 @@ impl ClientState {
                     texture_hash: blobs.and_then(|b| b.texture_hash.clone()),
                     comment_hash: blobs.and_then(|b| b.comment_hash.clone()),
                     listening: u.listening_channels.iter().map(|c| *c as i32).collect(),
-                }
+                })
             })
             .collect();
         users.sort_by_key(|u| u.session);
-        let mut channels: Vec<SnapChannel> = self
+        let mut channels: Vec<Arc<SnapChannel>> = self
             .channels
             .values()
-            .map(|c| SnapChannel {
-                id: c.id as i32,
-                parent: if c.id == 0 {
-                    None
-                } else {
-                    c.parent_id.map(|p| p as i32)
-                },
-                name: c.name.clone(),
-                description: self.channel_description_state(c.id),
-                position: c.position,
-                temporary: c.is_temporary,
-                links: c.links.iter().map(|l| *l as i32).collect(),
-                max_users: c.max_users,
-                permissions: c.permissions,
-                enter_restricted: c.is_enter_restricted,
-                can_enter: c.can_enter,
-                description_hash: self
-                    .channel_blobs
-                    .get(&c.id)
-                    .and_then(|b| b.description_hash.clone()),
+            .map(|c| {
+                Arc::new(SnapChannel {
+                    id: c.id as i32,
+                    parent: if c.id == 0 {
+                        None
+                    } else {
+                        c.parent_id.map(|p| p as i32)
+                    },
+                    name: c.name.clone(),
+                    description: self.channel_description_state(c.id),
+                    position: c.position,
+                    temporary: c.is_temporary,
+                    links: c.links.iter().map(|l| *l as i32).collect(),
+                    max_users: c.max_users,
+                    permissions: c.permissions,
+                    enter_restricted: c.is_enter_restricted,
+                    can_enter: c.can_enter,
+                    description_hash: self
+                        .channel_blobs
+                        .get(&c.id)
+                        .and_then(|b| b.description_hash.clone()),
+                })
             })
             .collect();
         channels.sort_by_key(|c| c.id);
@@ -493,13 +494,13 @@ impl ClientState {
         session_id: u32,
         is_talking: bool,
         talking_state: TalkingState,
-    ) -> Option<UserInfo> {
+    ) -> bool {
         if let Some(user) = self.users.get_mut(&session_id) {
             user.is_talking = is_talking;
             user.talking_state = talking_state;
-            Some(user.clone())
+            true
         } else {
-            None
+            false
         }
     }
 

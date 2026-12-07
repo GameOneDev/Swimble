@@ -67,11 +67,13 @@ pub async fn write_raw_packet<W: AsyncWriteExt + Unpin>(
     type_id: u16,
     payload: &[u8],
 ) -> std::io::Result<()> {
-    let mut header = [0u8; 6];
-    header[0..2].copy_from_slice(&type_id.to_be_bytes());
-    header[2..6].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    writer.write_all(&header).await?;
-    writer.write_all(payload).await?;
+    // One write per frame: over TLS each write becomes its own record, so a
+    // separate header write would double the records and syscalls.
+    let mut frame = Vec::with_capacity(6 + payload.len());
+    frame.extend_from_slice(&type_id.to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await?;
     writer.flush().await?;
     Ok(())
 }

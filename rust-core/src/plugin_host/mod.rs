@@ -101,9 +101,6 @@ impl Drop for UpdateCheckGuard {
     }
 }
 
-/// Period of the tick that turns [`EventSink::post_rt`] events into drains.
-pub const RT_EVENT_TICK: Duration = Duration::from_millis(10);
-
 impl From<CallError> for HostError {
     fn from(e: CallError) -> Self {
         match e {
@@ -684,15 +681,9 @@ pub fn manager() -> &'static PluginManager {
         m.events.set_notifier(|| {
             let _ = plugin_main().post(|| manager().pump_events());
         });
-        // Turns real-time posts (audio threads) into drains. iOS never loads
-        // plugins, so it skips this 10 ms wakeup (battery).
-        #[cfg(not(target_os = "ios"))]
-        let _ = std::thread::Builder::new()
-            .name("swimble-plugin-event-tick".into())
-            .spawn(|| loop {
-                std::thread::sleep(RT_EVENT_TICK);
-                manager().events.take_rt_pending();
-            });
+        // No periodic tick for `EventSink::post_rt`: nothing posts real-time
+        // events, and a 10 ms timer thread would only cost idle wakeups. An
+        // audio-thread producer must arrange for `take_rt_pending` to be called.
         m
     })
 }
@@ -1398,29 +1389,29 @@ mod tests {
         c.update(|s| {
             s.synchronized = true;
             s.channels = vec![
-                SnapChannel {
+                Arc::new(SnapChannel {
                     id: 0,
                     name: "Root".into(),
                     ..Default::default()
-                },
-                SnapChannel {
+                }),
+                Arc::new(SnapChannel {
                     id: 3,
                     parent: Some(0),
                     name: "Lobby".into(),
                     ..Default::default()
-                },
+                }),
             ];
             s.users = vec![
-                SnapUser {
+                Arc::new(SnapUser {
                     session: 1,
                     channel_id: 0,
                     ..Default::default()
-                },
-                SnapUser {
+                }),
+                Arc::new(SnapUser {
                     session: 2,
                     channel_id: 3,
                     ..Default::default()
-                },
+                }),
             ];
         });
         c

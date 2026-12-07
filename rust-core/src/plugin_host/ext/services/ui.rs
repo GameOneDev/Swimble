@@ -395,11 +395,8 @@ unsafe extern "C" fn ui_patch_tree(host: HostPtr, slot: SwimbleStr, patch: Swimb
             }
             let e = entry(&mut map, inst);
             let current = e.trees.get(&key).ok_or(SWIMBLE_NOT_FOUND)?;
-            let next = ui_tree::apply_patch(current, &ops).map_err(|e| e.status())?;
-            let json = next.to_string();
-            if json.len() > ui_tree::MAX_TREE_BYTES {
-                return Err(SWIMBLE_TOO_LARGE);
-            }
+            // Size-checked against MAX_TREE_BYTES (TOO_LARGE) inside.
+            let (next, json) = ui_tree::apply_patch_json(current, &ops).map_err(|e| e.status())?;
             e.trees.insert(key.clone(), next);
             forward_tree(&inst.plugin_key, &key, json);
             Ok(SWIMBLE_OK)

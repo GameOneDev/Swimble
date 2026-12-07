@@ -355,16 +355,16 @@ mod tests {
             s.host = "a.example".into();
             s.port = 64738;
             s.local_session = Some(1);
-            s.users = vec![SnapUser {
+            s.users = vec![Arc::new(SnapUser {
                 session: 1,
                 name: "me".into(),
                 ..Default::default()
-            }];
-            s.channels = vec![SnapChannel {
+            })];
+            s.channels = vec![Arc::new(SnapChannel {
                 id: 0,
                 name: "Root".into(),
                 ..Default::default()
-            }];
+            })];
         });
         let a_dyn: Arc<dyn HostConnection> = a.clone();
         let ia = m.connections.register(&a_dyn, 1);

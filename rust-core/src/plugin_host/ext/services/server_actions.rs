@@ -552,30 +552,30 @@ mod tests {
             s.synchronized = true;
             s.local_session = Some(1);
             s.channels = vec![
-                SnapChannel {
+                Arc::new(SnapChannel {
                     id: 0,
                     name: "Root".into(),
                     ..Default::default()
-                },
-                SnapChannel {
+                }),
+                Arc::new(SnapChannel {
                     id: 2,
                     parent: Some(0),
                     name: "Lobby".into(),
                     ..Default::default()
-                },
+                }),
             ];
             s.users = vec![
-                SnapUser {
+                Arc::new(SnapUser {
                     session: 1,
                     name: "me".into(),
                     ..Default::default()
-                },
-                SnapUser {
+                }),
+                Arc::new(SnapUser {
                     session: 7,
                     name: "bob".into(),
                     channel_id: 2,
                     ..Default::default()
-                },
+                }),
             ];
         });
         fake

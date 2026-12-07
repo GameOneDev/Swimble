@@ -64,8 +64,9 @@ new `plugin_ffi` surface.
   batch. Reliable events (lifecycle, focus, add/remove/enter/exit, plugin
   data, chat, routed results) are never dropped; on overflow of the droppable
   lane (talking/user/channel/transmission state) its oldest event is dropped
-  and counted. Audio threads use `EventSink::post_rt` (no locks, no
-  allocation); a 10 ms tick thread turns those into drains.
+  and counted. `EventSink::post_rt` (no locks, no allocation) is for audio
+  threads but has no producer yet, so no tick thread runs; a producer must
+  have something call `take_rt_pending` to turn those posts into drains.
 * **Lifecycle from Swift**: `enable`/`disable`/`install`/`remove`/`bootstrap`
   are `async` in uniffi and run on a helper thread; binding/grant changes are
   posted to plugin-main. Nothing blocks the MainActor.

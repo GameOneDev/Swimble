@@ -185,7 +185,6 @@ pub struct MumbleClient {
     shutdown_tx: Arc<RwLock<Option<watch::Sender<bool>>>>,
     pub(crate) runner: Arc<TokioRunner>,
     pub(crate) audio_mixer: Arc<Mutex<AudioMixer>>,
-    pub(crate) speaker_consumer: Arc<Mutex<rtrb::Consumer<f32>>>,
     last_udp_ping_received: Arc<RwLock<Instant>>,
     crypt_state: Arc<Mutex<Option<CryptStateOCB2>>>,
     tokens: Arc<RwLock<Vec<String>>>,
@@ -216,9 +215,7 @@ pub struct MumbleClient {
 impl MumbleClient {
     #[uniffi::constructor]
     pub fn new(handler: Box<dyn MumbleEventHandler>) -> Arc<Self> {
-        let (speaker_producer, speaker_consumer) = rtrb::RingBuffer::<f32>::new(48000 / 5 * 2);
-        let audio_mixer =
-            AudioMixer::new(speaker_producer).expect("Failed to initialize AudioMixer");
+        let audio_mixer = AudioMixer::new().expect("Failed to initialize AudioMixer");
 
         Arc::new(Self {
             handler: handler.into(),
@@ -228,7 +225,6 @@ impl MumbleClient {
             shutdown_tx: Arc::new(RwLock::new(None)),
             runner: Arc::new(TokioRunner::new()),
             audio_mixer: Arc::new(Mutex::new(audio_mixer)),
-            speaker_consumer: Arc::new(Mutex::new(speaker_consumer)),
             last_udp_ping_received: Arc::new(RwLock::new(
                 Instant::now()
                     .checked_sub(Duration::from_secs(60))
@@ -721,7 +717,7 @@ impl MumbleClient {
                             TYPE_SERVER_SYNC => {
                                 if let Ok(sync) = proto::ServerSync::decode(&packet.payload[..]) {
                                     handshake_done = true;
-                                    let (info, welcome_opt) = {
+                                    let (info, welcome_opt, channels, users) = {
                                         let mut state = state_arc.write().unwrap();
                                         state.my_session = sync.session;
                                         state.connection_status = ConnectionStatus::Connected;
@@ -736,7 +732,7 @@ impl MumbleClient {
                                                 state.server_info.welcome_text = welcome.clone();
                                             }
                                         }
-                                        (state.server_info.clone(), sync.welcome_text)
+                                        (state.server_info.clone(), sync.welcome_text, state.channels_list(), state.users_list())
                                     };
                                     // Initial state (UserAdded/ChannelAdded/ChannelEntered)
                                     // was posted as it arrived, before this.
@@ -744,6 +740,10 @@ impl MumbleClient {
                                     if let Some(conn) = hc_task.id() {
                                         hc_task.post_all(vec![HostEvent::ServerSynchronized { conn }]);
                                     }
+                                    // The initial state is sent once here (channels before users, both
+                                    // before Connected), not per packet during the sync.
+                                    handler_arc.on_channels_updated(channels);
+                                    handler_arc.on_users_updated(users);
                                     handler_arc.on_connection_status_changed(ConnectionStatus::Connected);
                                     handler_arc.on_server_connection_info_updated(info);
 
@@ -817,7 +817,7 @@ impl MumbleClient {
                                         } else {
                                             None
                                         };
-                                        (msg, state.channels_list(), host_events)
+                                        (msg, state.is_synced.then(|| state.channels_list()), host_events)
                                     };
                                     hc_task.refresh_if_synced();
                                     hc_task.post_all(host_events);
@@ -836,7 +836,10 @@ impl MumbleClient {
                                         };
                                         handler_arc.on_chat_message(chat);
                                     }
-                                    handler_arc.on_channels_updated(channels);
+                                    // Before ServerSync the whole list is sent once, at sync.
+                                    if let Some(channels) = channels {
+                                        handler_arc.on_channels_updated(channels);
+                                    }
 
                                     // If description was not sent inline but hash was provided, request the full blob
                                     if cstate.description.is_none() {
@@ -863,7 +866,7 @@ impl MumbleClient {
                                         } else {
                                             None
                                         };
-                                        (msg, state.channels_list(), removed)
+                                        (msg, state.is_synced.then(|| state.channels_list()), removed)
                                     };
                                     hc_task.refresh_if_synced();
                                     if let (true, Some(conn)) = (removed, hc_task.id()) {
@@ -884,19 +887,46 @@ impl MumbleClient {
                                         };
                                         handler_arc.on_chat_message(chat);
                                     }
-                                    handler_arc.on_channels_updated(channels);
+                                    if let Some(channels) = channels {
+                                        handler_arc.on_channels_updated(channels);
+                                    }
                                 }
                             }
                             TYPE_USER_STATE => {
                                 if let Ok(ustate) = proto::UserState::decode(&packet.payload[..]) {
+                                    // If comment or texture was not sent inline but hash was provided, request the full blob
+                                    // (decided up front so `ustate` can be moved into the state below).
+                                    let wants_blob = |inline: bool, hash: &Option<Vec<u8>>| !inline && hash.as_ref().is_some_and(|h| !h.is_empty());
+                                    let req_comments: Vec<u32> = ustate.session.filter(|_| wants_blob(ustate.comment.is_some(), &ustate.comment_hash)).into_iter().collect();
+                                    let req_textures: Vec<u32> = ustate.session.filter(|_| wants_blob(ustate.texture.is_some(), &ustate.texture_hash)).into_iter().collect();
                                     let (user_event_msg, users, host_events) = {
                                         let mut state = state_arc.write().unwrap();
                                         let my_session = state.my_session;
                                         let session = ustate.session.unwrap_or(0);
-                                        let prev_user = state.users.get(&session).cloned();
+                                        // Light copy for the diff: the comment and avatar bytes are compared
+                                        // here instead of being cloned.
+                                        let prev = state.users.get(&session).map(|u| {
+                                            let replaced = |old: Option<&[u8]>, new: Option<&[u8]>| {
+                                                new.is_some_and(|n| old != Some(n).filter(|n| !n.is_empty()))
+                                            };
+                                            let blob_changes = (
+                                                replaced(u.comment.as_deref().map(str::as_bytes), ustate.comment.as_deref().map(str::as_bytes)),
+                                                replaced(u.texture.as_deref(), ustate.texture.as_deref()),
+                                            );
+                                            let light = UserInfo {
+                                                name: u.name.clone(),
+                                                comment: None,
+                                                cert_hash: u.cert_hash.clone(),
+                                                texture: None,
+                                                listening_channels: u.listening_channels.clone(),
+                                                ..*u
+                                            };
+                                            (light, blob_changes)
+                                        });
+                                        let prev_user = prev.as_ref().map(|(u, _)| u);
                                         let prev_blobs = state.user_blobs.get(&session).cloned().unwrap_or_default();
                                         let is_synced = state.is_synced;
-                                        let target_name = prev_user.as_ref().map(|u| u.name.clone())
+                                        let target_name = prev_user.map(|u| u.name.clone())
                                             .or_else(|| ustate.name.clone())
                                             .unwrap_or_else(|| format!("User #{}", session));
                                         let actor_name = ustate.actor.and_then(|a| state.users.get(&a).map(|u| u.name.clone()));
@@ -904,7 +934,7 @@ impl MumbleClient {
                                         let mut msg: Option<String> = None;
 
                                         if is_synced {
-                                            if let Some(prev) = &prev_user {
+                                            if let Some(prev) = prev_user {
                                                 // Check admin action
                                                 if let Some(actor) = &actor_name {
                                                     if ustate.actor != Some(session) {
@@ -981,7 +1011,7 @@ impl MumbleClient {
                                                 }
 
                                                 // Comment
-                                                if msg.is_none() && ustate.comment.is_some() && ustate.comment.as_deref() != prev.comment.as_deref() {
+                                                if msg.is_none() && ustate.comment.is_some() && ustate.comment.as_deref() != state.users.get(&session).and_then(|u| u.comment.as_deref()) {
                                                     if Some(session) == my_session {
                                                         msg = Some("You changed comment.".to_string());
                                                     } else {
@@ -1005,15 +1035,16 @@ impl MumbleClient {
                                             }
                                         }
 
-                                        let now_user = state.update_user(ustate.clone());
-                                        let host_events = match hc_task.id() {
-                                            Some(conn) => {
+                                        state.update_user(ustate);
+                                        let host_events = match (hc_task.id(), state.users.get(&session)) {
+                                            (Some(conn), Some(now_user)) => {
                                                 let blobs = state.user_blobs.get(&session).cloned().unwrap_or_default();
-                                                user_state_events(conn, prev_user.as_ref().map(|u| (u, &prev_blobs)), (&now_user, &blobs))
+                                                let prev = prev.as_ref().map(|(u, changes)| (u, &prev_blobs, *changes));
+                                                user_state_events_light(conn, prev, (now_user, &blobs))
                                             }
-                                            None => Vec::new(),
+                                            _ => Vec::new(),
                                         };
-                                        (msg, state.users_list(), host_events)
+                                        (msg, is_synced.then(|| state.users_list()), host_events)
                                     };
                                     hc_task.refresh_if_synced();
                                     hc_task.post_all(host_events);
@@ -1032,25 +1063,11 @@ impl MumbleClient {
                                         };
                                         handler_arc.on_chat_message(chat);
                                     }
-                                    handler_arc.on_users_updated(users);
+                                    // Before ServerSync the whole list is sent once, at sync.
+                                    if let Some(users) = users {
+                                        handler_arc.on_users_updated(users);
+                                    }
 
-                                    // If comment or texture was not sent inline but hash was provided, request the full blob
-                                    let mut req_comments = Vec::new();
-                                    let mut req_textures = Vec::new();
-                                    if ustate.comment.is_none() {
-                                        if let (Some(sess), Some(ref hash)) = (ustate.session, &ustate.comment_hash) {
-                                            if !hash.is_empty() {
-                                                req_comments.push(sess);
-                                            }
-                                        }
-                                    }
-                                    if ustate.texture.is_none() {
-                                        if let (Some(sess), Some(ref hash)) = (ustate.session, &ustate.texture_hash) {
-                                            if !hash.is_empty() {
-                                                req_textures.push(sess);
-                                            }
-                                        }
-                                    }
                                     if !req_comments.is_empty() || !req_textures.is_empty() {
                                         let req = proto::RequestBlob {
                                             session_texture: req_textures,
@@ -1147,13 +1164,15 @@ impl MumbleClient {
                                     let (users, removed) = {
                                         let mut state = state_arc.write().unwrap();
                                         let removed = state.remove_user(uremove.session).is_some();
-                                        (state.users_list(), removed)
+                                        (state.is_synced.then(|| state.users_list()), removed)
                                     };
                                     hc_task.refresh_if_synced();
                                     if let (true, Some(conn)) = (removed, hc_task.id()) {
                                         hc_task.post_all(vec![HostEvent::UserRemoved { conn, user: uremove.session }]);
                                     }
-                                    handler_arc.on_users_updated(users);
+                                    if let Some(users) = users {
+                                        handler_arc.on_users_updated(users);
+                                    }
                                 }
                             }
                             TYPE_TEXT_MESSAGE => {
@@ -1652,24 +1671,31 @@ impl MumbleClient {
                             }
                             TYPE_PERMISSION_QUERY => {
                                 if let Ok(pq) = proto::PermissionQuery::decode(&packet.payload[..]) {
-                                    let perm_changes: Vec<i32> = {
+                                    let flush = pq.flush.unwrap_or(false);
+                                    let target = pq.channel_id.zip(pq.permissions);
+                                    let (perm_changes, changed) = {
                                         let mut state = state_arc.write().unwrap();
-                                        let before: std::collections::HashMap<u32, Option<u32>> =
-                                            state.channels.iter().map(|(id, c)| (*id, c.permissions)).collect();
-                                        if pq.flush.unwrap_or(false) {
-                                            for ch in state.channels.values_mut() { ch.permissions = None; }
+                                        let target_before = target.and_then(|(cid, _)| state.channels.get(&cid).map(|c| (c.permissions, c.can_enter)));
+                                        let mut perm_changes: Vec<i32> = Vec::new();
+                                        if flush {
+                                            for (id, ch) in state.channels.iter_mut() {
+                                                if ch.permissions.take().is_some() { perm_changes.push(*id as i32); }
+                                            }
                                         }
-                                        if let (Some(cid), Some(perms)) = (pq.channel_id, pq.permissions) {
+                                        let mut changed = false;
+                                        if let (Some((cid, perms)), Some((old_perms, old_can_enter))) = (target, target_before) {
                                             if let Some(ch) = state.channels.get_mut(&cid) {
                                                 ch.permissions = Some(perms);
                                                 ch.can_enter = perms & (0x4 | 0x1) != 0;
+                                                // `can_enter` counts too: PermissionDenied may have cleared it.
+                                                changed = ch.can_enter != old_can_enter;
+                                                perm_changes.retain(|id| *id != cid as i32);
+                                                if ch.permissions != old_perms { perm_changes.push(cid as i32); }
                                             }
                                         }
-                                        let mut changed: Vec<i32> = state.channels.iter()
-                                            .filter(|(id, c)| before.get(id).is_some_and(|p| *p != c.permissions))
-                                            .map(|(id, _)| *id as i32).collect();
-                                        changed.sort_unstable();
-                                        changed
+                                        changed |= !perm_changes.is_empty();
+                                        perm_changes.sort_unstable();
+                                        (perm_changes, changed)
                                     };
                                     hc_task.refresh_if_synced();
                                     if let Some(conn) = hc_task.id() {
@@ -1677,14 +1703,17 @@ impl MumbleClient {
                                             conn, channel, fields: vec![ChannelField::Permissions],
                                         }).collect());
                                     }
-                                    let channels = state_arc.read().unwrap().channels_list();
-                                    if pq.flush.unwrap_or(false) {
-                                        for channel in &channels {
-                                            let query = proto::PermissionQuery { channel_id: Some(channel.id), ..Default::default() };
-                                            let _ = cmd_tx.try_send(OutgoingCommand::Proto(TYPE_PERMISSION_QUERY, query.encode_to_vec()));
+                                    // Unchanged replies (the common case after a flush) skip the full list.
+                                    if flush || changed {
+                                        let channels = state_arc.read().unwrap().channels_list();
+                                        if flush {
+                                            for channel in &channels {
+                                                let query = proto::PermissionQuery { channel_id: Some(channel.id), ..Default::default() };
+                                                let _ = cmd_tx.try_send(OutgoingCommand::Proto(TYPE_PERMISSION_QUERY, query.encode_to_vec()));
+                                            }
                                         }
+                                        handler_arc.on_channels_updated(channels);
                                     }
-                                    handler_arc.on_channels_updated(channels);
                                 }
                             }
                             TYPE_REJECT => {
@@ -1981,7 +2010,6 @@ impl MumbleClient {
         self.self_priority_transmitting
             .store(false, Ordering::Relaxed);
         self.audio_mixer.lock().unwrap().reset();
-        while self.speaker_consumer.lock().unwrap().pop().is_ok() {}
         if let Some(tx) = self.shutdown_tx.write().unwrap().take() {
             let _ = tx.send(true);
         }
@@ -2083,6 +2111,13 @@ impl MumbleClient {
         self.audio_port
             .diagnostics
             .store(enabled, Ordering::Relaxed);
+        if !enabled {
+            // Stale sample vectors would otherwise be cloned by every
+            // `audio_metrics()` call for the rest of the session.
+            let mut metrics = self.audio_port.metrics.lock().unwrap();
+            metrics.mic_samples = Vec::new();
+            metrics.speaker_samples = Vec::new();
+        }
     }
     pub fn set_loopback_mode(&self, mode: u32) {
         self.audio_port
@@ -2250,55 +2285,7 @@ impl MumbleClient {
     }
 
     pub fn push_mic_pcm(&self, samples: Vec<f32>, target: Option<u8>) {
-        {
-            let state = self.state.read().unwrap();
-            if state.connection_status != ConnectionStatus::Connected {
-                return;
-            }
-            if state
-                .my_session
-                .and_then(|id| state.users.get(&id))
-                .is_some_and(|u| {
-                    u.is_muted
-                        || u.is_suppressed
-                        || u.is_deafened
-                        || u.is_self_muted
-                        || u.is_self_deafened
-                })
-            {
-                return;
-            }
-        }
-        let is_priority = {
-            let state = self.state.read().unwrap();
-            state
-                .my_session
-                .and_then(|sid| state.users.get(&sid))
-                .map(|u| u.is_priority_speaker)
-                .unwrap_or(false)
-        };
-        self.self_priority_transmitting
-            .store(is_priority, Ordering::Relaxed);
-
-        let effective_target =
-            target.unwrap_or_else(|| *self.active_voice_target_id.read().unwrap());
-        let packets = {
-            if let Ok(mut mixer) = self.audio_mixer.lock() {
-                mixer.push_mic_pcm(&samples, effective_target)
-            } else {
-                vec![]
-            }
-        };
-
-        for pkt in packets {
-            let encoded =
-                encode_client_voice_versioned(&pkt, self.modern_voice.load(Ordering::Relaxed));
-            if let Ok(guard) = self.voice_tx.read() {
-                if let Some(ref tx) = *guard {
-                    let _ = tx.try_send(encoded);
-                }
-            }
-        }
+        self.push_mic_pcm_slice(&samples, target);
     }
 
     pub fn finish_mic_stream(&self, target: Option<u8>) {
@@ -2317,7 +2304,7 @@ impl MumbleClient {
 
         if let Some(pkt) = maybe_pkt {
             let encoded =
-                encode_client_voice_versioned(&pkt, self.modern_voice.load(Ordering::Relaxed));
+                encode_client_voice_versioned(pkt, self.modern_voice.load(Ordering::Relaxed));
             if let Ok(guard) = self.voice_tx.read() {
                 if let Some(ref tx) = *guard {
                     // The terminator ends the speaker's stream on everyone else's
@@ -2596,23 +2583,8 @@ impl MumbleClient {
     /// Returns frame_count stereo frames as L,R interleaved samples.
     pub fn pull_speaker_pcm(&self, frame_count: u32) -> Vec<f32> {
         let frames = (frame_count as usize).min(8192);
-        let deafened = {
-            let state = self.state.read().unwrap();
-            state
-                .my_session
-                .and_then(|id| state.users.get(&id))
-                .is_some_and(|u| u.is_deafened || u.is_self_deafened)
-        };
-        // Three-phase render: plugin audio hooks run outside the mixer lock.
-        let conn = self
-            .plugin_connection_id()
-            .map(crate::plugin_host::connections::ConnId);
-        crate::audio_mixer::render_shared(&self.audio_mixer, frames, deafened, conn);
-        let mut consumer = self.speaker_consumer.lock().unwrap();
         let mut out = vec![0.0; frames * 2];
-        for sample in &mut out {
-            *sample = consumer.pop().unwrap_or(0.0);
-        }
+        self.render_into(frames, &mut out);
         out
     }
 
@@ -2769,6 +2741,78 @@ impl MumbleClient {
 }
 
 impl MumbleClient {
+    /// Mic PCM from the audio worker (see the exported `push_mic_pcm`).
+    pub(crate) fn push_mic_pcm_slice(&self, samples: &[f32], target: Option<u8>) {
+        {
+            let state = self.state.read().unwrap();
+            if state.connection_status != ConnectionStatus::Connected {
+                return;
+            }
+            if state
+                .my_session
+                .and_then(|id| state.users.get(&id))
+                .is_some_and(|u| {
+                    u.is_muted
+                        || u.is_suppressed
+                        || u.is_deafened
+                        || u.is_self_muted
+                        || u.is_self_deafened
+                })
+            {
+                return;
+            }
+        }
+        let is_priority = {
+            let state = self.state.read().unwrap();
+            state
+                .my_session
+                .and_then(|sid| state.users.get(&sid))
+                .map(|u| u.is_priority_speaker)
+                .unwrap_or(false)
+        };
+        self.self_priority_transmitting
+            .store(is_priority, Ordering::Relaxed);
+
+        let effective_target =
+            target.unwrap_or_else(|| *self.active_voice_target_id.read().unwrap());
+        let packets = {
+            if let Ok(mut mixer) = self.audio_mixer.lock() {
+                mixer.push_mic_pcm(samples, effective_target)
+            } else {
+                vec![]
+            }
+        };
+
+        for pkt in packets {
+            let encoded =
+                encode_client_voice_versioned(pkt, self.modern_voice.load(Ordering::Relaxed));
+            if let Ok(guard) = self.voice_tx.read() {
+                if let Some(ref tx) = *guard {
+                    let _ = tx.try_send(encoded);
+                }
+            }
+        }
+    }
+
+    /// Render `frames` stereo frames (L,R interleaved) of speaker audio into
+    /// the front of `out`; samples the mixer did not produce are zeroed.
+    pub(crate) fn render_into(&self, frames: usize, out: &mut [f32]) {
+        let deafened = {
+            let state = self.state.read().unwrap();
+            state
+                .my_session
+                .and_then(|id| state.users.get(&id))
+                .is_some_and(|u| u.is_deafened || u.is_self_deafened)
+        };
+        // Three-phase render: plugin audio hooks run outside the mixer lock.
+        let conn = self
+            .plugin_connection_id()
+            .map(crate::plugin_host::connections::ConnId);
+        let out = &mut out[..frames * 2];
+        let n = crate::audio_mixer::render_shared(&self.audio_mixer, frames, deafened, conn, out);
+        out[n..].fill(0.0);
+    }
+
     /// The local capture gate opened or closed (called from the audio
     /// worker thread on every edge): record the local user's talking state
     /// and post `UserTalkingStateChanged` for our own session plus
@@ -2830,7 +2874,7 @@ impl MumbleClient {
 // ---------------------------------------------------------------------------
 
 use crate::plugin_host::connections::{
-    ConnId, ConnSnapshot, HostConnection, ServerAction, TextTarget, WhisperTargetSpec,
+    ConnId, ConnSnapshot, HostConnection, ServerAction, SnapUser, TextTarget, WhisperTargetSpec,
 };
 use crate::plugin_host::events::{ChannelField, HostEvent, UserField};
 use crate::plugin_host::ext::abi::{SWIMBLE_DENIED, SWIMBLE_OK};
@@ -2960,14 +3004,30 @@ pub(crate) fn apply_self_flags(
 /// Events for one processed `UserState`, in Mumble's order: a new user yields
 /// `UserAdded` then `ChannelEntered(prev = None)`; a move yields
 /// `ChannelExited` then `ChannelEntered`; other changes a `UserStateChanged`.
+#[cfg(test)]
 pub(crate) fn user_state_events(
     conn: ConnId,
     prev: Option<(&UserInfo, &UserBlobs)>,
     new: (&UserInfo, &UserBlobs),
 ) -> Vec<HostEvent> {
+    let prev = prev.map(|(old, old_blobs)| {
+        let changes = (old.comment != new.0.comment, old.texture != new.0.texture);
+        (old, old_blobs, changes)
+    });
+    user_state_events_light(conn, prev, new)
+}
+
+/// [`user_state_events`] with the comment and texture comparisons done by
+/// the caller (`(comment_changed, texture_changed)`), so `prev` need not
+/// carry those bytes.
+pub(crate) fn user_state_events_light(
+    conn: ConnId,
+    prev: Option<(&UserInfo, &UserBlobs, (bool, bool))>,
+    new: (&UserInfo, &UserBlobs),
+) -> Vec<HostEvent> {
     let (user, blobs) = new;
     let session = user.session_id;
-    let Some((old, old_blobs)) = prev else {
+    let Some((old, old_blobs, (comment_changed, texture_changed))) = prev else {
         return vec![
             HostEvent::UserAdded {
                 conn,
@@ -3020,13 +3080,13 @@ pub(crate) fn user_state_events(
     );
     check(old.is_recording != user.is_recording, UserField::Recording);
     check(
-        old.comment != user.comment
+        comment_changed
             || old_blobs.comment_hash != blobs.comment_hash
             || old_blobs.comment_fetched != blobs.comment_fetched,
         UserField::Comment,
     );
     check(
-        old.texture != user.texture || old_blobs.texture_hash != blobs.texture_hash,
+        texture_changed || old_blobs.texture_hash != blobs.texture_hash,
         UserField::Texture,
     );
     check(
@@ -3515,13 +3575,20 @@ impl ClientHostConn {
             return;
         }
         let _serial = self.snapshot_lock.lock();
-        self.snapshot.rcu(|cur| {
-            let mut next = ConnSnapshot::clone(cur);
-            if let Some(u) = next.users.iter_mut().find(|u| u.session == session) {
-                u.talking = mumble_ts;
-            }
-            next
+        let cur = self.snapshot.load();
+        // Users are sorted by session; only the patched entry is copied.
+        let Ok(i) = cur.users.binary_search_by_key(&session, |u| u.session) else {
+            return;
+        };
+        if cur.users[i].talking == mumble_ts {
+            return;
+        }
+        let mut next = ConnSnapshot::clone(&cur);
+        next.users[i] = Arc::new(SnapUser {
+            talking: mumble_ts,
+            ..SnapUser::clone(&cur.users[i])
         });
+        self.snapshot.store(Arc::new(next));
     }
 
     /// Post a talking change (after refreshing the snapshot).
@@ -4810,7 +4877,8 @@ mod plugin_host_tests {
         let mut st = r.state.write().unwrap();
         let prev = st.users.get(&3).cloned().unwrap();
         let prev_blobs = st.user_blobs.get(&3).cloned().unwrap_or_default();
-        let now = st.update_user(echo);
+        st.update_user(echo);
+        let now = st.users[&3].clone();
         let blobs = st.user_blobs.get(&3).cloned().unwrap_or_default();
         assert!(user_state_events(conn, Some((&prev, &prev_blobs)), (&now, &blobs)).is_empty());
         drop(st);

@@ -161,23 +161,23 @@ fn extension_core_services_through_c_abi() {
         s.local_session = Some(1);
         s.server_version = Some((1, 5, 0));
         s.users = vec![
-            SnapUser {
+            Arc::new(SnapUser {
                 session: 1,
                 name: "me".into(),
                 ..Default::default()
-            },
-            SnapUser {
+            }),
+            Arc::new(SnapUser {
                 session: 2,
                 name: "bob".into(),
                 channel_id: 0,
                 ..Default::default()
-            },
+            }),
         ];
-        s.channels = vec![SnapChannel {
+        s.channels = vec![Arc::new(SnapChannel {
             id: 0,
             name: "Root".into(),
             ..Default::default()
-        }];
+        })];
     });
     let conn_dyn: Arc<dyn HostConnection> = conn.clone();
     let cid = m.connections.register(&conn_dyn, 1);

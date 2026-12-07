@@ -870,18 +870,18 @@ mod tests {
         let m = crate::plugin_host::manager();
         let fc = FakeConnection::new();
         fc.update(|s| {
-            s.users = vec![SnapUser {
+            s.users = vec![Arc::new(SnapUser {
                 session: 7,
                 name: "Zed".into(),
                 self_mute: true,
                 ..Default::default()
-            }];
-            s.channels = vec![SnapChannel {
+            })];
+            s.channels = vec![Arc::new(SnapChannel {
                 id: 3,
                 parent: Some(0),
                 name: "Lobby".into(),
                 ..Default::default()
-            }];
+            })];
         });
         let dynconn: Arc<dyn HostConnection> = fc.clone();
         let c = m.connections.register(&dynconn, 1);

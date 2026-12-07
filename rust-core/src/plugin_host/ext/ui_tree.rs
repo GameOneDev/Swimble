@@ -736,10 +736,25 @@ fn parse_versioned(json: &str) -> Result<Map<String, Value>, UiTreeError> {
 /// Validate a document JSON string and return its root node as a `Value`
 /// (the canonical form the host stores and forwards).
 pub fn validate_document(json: &str) -> Result<Value, UiTreeError> {
-    let obj = parse_versioned(json)?;
+    let doc = Value::Object(parse_versioned(json)?);
+    validate_value(&doc)?;
+    Ok(doc)
+}
+
+/// The checks of [`validate_document`] past parsing and the size limit, on
+/// an in-memory document.
+pub fn validate_value(doc: &Value) -> Result<(), UiTreeError> {
+    let Value::Object(obj) = doc else {
+        return Err(invalid("top level must be an object"));
+    };
+    match obj.get("v").and_then(Value::as_str) {
+        Some(SUI_VERSION) => {}
+        Some(other) => return Err(invalid(format!("unsupported version {other:?}"))),
+        None => return Err(invalid("missing \"v\": \"sui/1\"")),
+    }
     let root = obj.get("root").ok_or_else(|| invalid("missing \"root\""))?;
     Walker::new().node(root, 1)?;
-    Ok(Value::Object(obj))
+    Ok(())
 }
 
 /// Validate and parse into the typed model.
@@ -846,6 +861,12 @@ fn remove_by_id(node: &mut Value, id: &str) -> bool {
 /// [`validate_document`]) and re-validate the result. On error the document
 /// is left unchanged.
 pub fn apply_patch(doc: &Value, ops: &[PatchOp]) -> Result<Value, UiTreeError> {
+    apply_patch_json(doc, ops).map(|(next, _)| next)
+}
+
+/// [`apply_patch`], also returning the result's JSON (serialized once, for
+/// the size check and for forwarding).
+pub fn apply_patch_json(doc: &Value, ops: &[PatchOp]) -> Result<(Value, String), UiTreeError> {
     let mut next = doc.clone();
     let root = next
         .get_mut("root")
@@ -891,7 +912,14 @@ pub fn apply_patch(doc: &Value, ops: &[PatchOp]) -> Result<Value, UiTreeError> {
         }
     }
     let text = serde_json::to_string(&next).map_err(|e| invalid(e.to_string()))?;
-    validate_document(&text)
+    // Same checks, in the same order, as `validate_document(&text)`.
+    if text.len() > MAX_TREE_BYTES {
+        return Err(UiTreeError::TooLarge(format!(
+            "JSON exceeds {MAX_TREE_BYTES} bytes"
+        )));
+    }
+    validate_value(&next)?;
+    Ok((next, text))
 }
 
 #[cfg(test)]

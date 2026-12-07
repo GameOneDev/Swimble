@@ -15,15 +15,39 @@ use std::{
 const CAPACITY: usize = 8192;
 /// Largest capture callback accepted (split into CAPACITY blocks): 1 s at 384 kHz.
 const MAX_CAPTURE_FRAMES: usize = 384_000;
+/// Header of one captured block; its `len` samples are in the sample ring.
 pub struct Capture {
-    pub samples: [f32; CAPACITY],
-    pub len: usize,
+    pub len: u32,
     pub rate: u32,
     pub target: i32,
 }
+/// Capture queue: samples are committed before the header that describes them.
+struct CaptureTx {
+    samples: rtrb::Producer<f32>,
+    blocks: rtrb::Producer<Capture>,
+}
+struct CaptureRx {
+    samples: rtrb::Consumer<f32>,
+    blocks: rtrb::Consumer<Capture>,
+}
+impl CaptureRx {
+    /// Pop the next block, replacing the contents of `out` with its samples.
+    fn pop(&mut self, out: &mut Vec<f32>) -> Option<Capture> {
+        let block = self.blocks.pop().ok()?;
+        out.clear();
+        // The producer commits the samples before pushing their header.
+        if let Ok(chunk) = self.samples.read_chunk(block.len as usize) {
+            let (a, b) = chunk.as_slices();
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            chunk.commit_all();
+        }
+        Some(block)
+    }
+}
 pub struct AudioPort {
-    capture: UnsafeCell<rtrb::Producer<Capture>>,
-    input: Mutex<rtrb::Consumer<Capture>>,
+    capture: UnsafeCell<CaptureTx>,
+    input: Mutex<CaptureRx>,
     output: Mutex<rtrb::Producer<f32>>,
     playback: UnsafeCell<rtrb::Consumer<f32>>,
     capture_busy: AtomicBool,
@@ -43,12 +67,20 @@ unsafe impl Sync for AudioPort {}
 impl AudioPort {
     pub fn new() -> Arc<Self> {
         // Sink-node capture delivers a block every I/O cycle (~3-10 ms);
-        // 64 blocks keep roughly 100-600 ms of headroom for a stalled worker.
-        let (cp, cc) = rtrb::RingBuffer::new(64);
+        // 64 blocks keep roughly 100-600 ms of headroom for a stalled worker,
+        // and 2^17 samples (~2.7 s at 48 kHz) hold their audio.
+        let (bp, bc) = rtrb::RingBuffer::new(64);
+        let (cp, cc) = rtrb::RingBuffer::new(1 << 19);
         let (sp, sc) = rtrb::RingBuffer::new(9600 * 2);
         Arc::new(Self {
-            capture: UnsafeCell::new(cp),
-            input: Mutex::new(cc),
+            capture: UnsafeCell::new(CaptureTx {
+                samples: cp,
+                blocks: bp,
+            }),
+            input: Mutex::new(CaptureRx {
+                samples: cc,
+                blocks: bc,
+            }),
             output: Mutex::new(sp),
             playback: UnsafeCell::new(sc),
             capture_busy: AtomicBool::new(false),
@@ -138,24 +170,31 @@ pub unsafe extern "C" fn swimble_audio_capture(
         // Hardware buffers can exceed one block (taps deliver ~100 ms, so
         // 9600 frames at 96 kHz); split them instead of dropping them.
         let input = std::slice::from_raw_parts(samples, len as usize);
+        let tx = &mut *p.capture.get();
         for part in input.chunks(CAPACITY) {
-            let mut block = Capture {
-                samples: [0.0; CAPACITY],
-                len: part.len(),
-                rate,
-                target,
+            // Check the header slot first: samples without a header would
+            // desynchronize the queue.
+            let chunk = if tx.blocks.is_full() {
+                None
+            } else {
+                tx.samples.write_chunk_uninit(part.len()).ok()
             };
-            for (out, &sample) in block.samples[..part.len()].iter_mut().zip(part) {
-                *out = if sample.is_finite() {
+            let Some(chunk) = chunk else {
+                p.overruns.fetch_add(1, Ordering::Relaxed);
+                break;
+            };
+            chunk.fill_from_iter(part.iter().map(|&sample| {
+                if sample.is_finite() {
                     (sample * gain).clamp(-1.0, 1.0)
                 } else {
                     0.0
-                };
-            }
-            if (&mut *p.capture.get()).push(block).is_err() {
-                p.overruns.fetch_add(1, Ordering::Relaxed);
-                break;
-            }
+                }
+            }));
+            let _ = tx.blocks.push(Capture {
+                len: part.len() as u32,
+                rate,
+                target,
+            });
         }
         p.capture_busy.store(false, Ordering::Release);
     }));
@@ -182,15 +221,22 @@ pub unsafe extern "C" fn swimble_audio_playback(
             return;
         }
         let consumer = &mut *p.playback.get();
+        // One read commit per callback instead of an atomic store per sample.
+        let chunk = consumer.read_chunk(consumer.slots().min(frames as usize * 2));
+        let (a, b) = chunk.as_ref().map_or((&[][..], &[][..]), |c| c.as_slices());
+        let mut queued = a.iter().chain(b).copied();
         let mut missing = false;
         for i in 0..frames as usize {
-            let l = consumer.pop().unwrap_or_else(|_| {
+            let l = queued.next().unwrap_or_else(|| {
                 missing = true;
                 0.0
             });
-            let r = consumer.pop().unwrap_or(0.0);
+            let r = queued.next().unwrap_or(0.0);
             *left.add(i) = (l * gain).clamp(-1.0, 1.0);
             *right.add(i) = (r * gain).clamp(-1.0, 1.0);
+        }
+        if let Ok(chunk) = chunk {
+            chunk.commit_all();
         }
         if missing {
             p.underruns.fetch_add(1, Ordering::Relaxed);
@@ -220,6 +266,11 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
     {
         let mut source_rate = 48000;
         let mut resampler: Option<SincFixedIn<f32>> = None;
+        // Reused buffers: no per-block allocation on the audio worker.
+        let mut resampled: Vec<Vec<f32>> = Vec::new();
+        let mut input = Vec::<f32>::with_capacity(CAPACITY);
+        let mut converted = Vec::<f32>::with_capacity(CAPACITY * 8);
+        let mut speaker = vec![0.0f32; 960];
         // Queue only permitted recording audio and explicitly enabled local
         // preview audio. Closed-gate mic samples must never reach the WAV.
         let mut mic = VecDeque::<[f32; 2]>::with_capacity(19200);
@@ -237,7 +288,7 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
             };
             let port = &client.audio_port;
             if !port.active.load(Ordering::Acquire) {
-                while port.input.lock().unwrap().pop().is_ok() {}
+                while port.input.lock().unwrap().pop(&mut input).is_some() {}
                 mic.clear();
                 if let Some(converter) = resampler.as_mut() {
                     converter.reset();
@@ -255,8 +306,8 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
                 .plugin_connection_id()
                 .map(crate::plugin_host::connections::ConnId);
             loop {
-                let block = port.input.lock().unwrap().pop();
-                let Ok(block) = block else { break };
+                let block = port.input.lock().unwrap().pop(&mut input);
+                let Some(block) = block else { break };
                 if source_rate != block.rate {
                     source_rate = block.rate;
                     resampler = if source_rate == 48000 {
@@ -277,6 +328,9 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
                         )
                         .ok()
                     };
+                    if let Some(converter) = resampler.as_ref() {
+                        resampled = converter.output_buffer_allocate(true);
+                    }
                 }
                 let transmitting = block.target >= 0;
                 if transmitting != was_transmitting {
@@ -289,16 +343,17 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
                     client.local_transmission_changed(transmitting);
                 }
                 was_transmitting = transmitting;
-                let mut converted = if let Some(ref mut converter) = resampler {
-                    let _ = converter.set_chunk_size(block.len);
-                    converter
-                        .process(&[&block.samples[..block.len]], None)
-                        .ok()
-                        .and_then(|mut channels| channels.pop())
-                        .unwrap_or_default()
+                converted.clear();
+                if let Some(ref mut converter) = resampler {
+                    let _ = converter.set_chunk_size(input.len());
+                    if let Ok((_, n)) =
+                        converter.process_into_buffer(&[&input], &mut resampled, None)
+                    {
+                        converted.extend_from_slice(&resampled[0][..n]);
+                    }
                 } else {
-                    block.samples[..block.len].to_vec()
-                };
+                    converted.extend_from_slice(&input);
+                }
                 // Plugin hooks and transmitted plugin sources, outside every
                 // lock, before metering, recording and encoding.
                 crate::audio_mixer::AudioMixer::process_capture(conn, &mut converted, transmitting);
@@ -329,7 +384,7 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
                     block.target as u8
                 };
                 if transmitting {
-                    client.push_mic_pcm(converted, Some(target));
+                    client.push_mic_pcm_slice(&converted, Some(target));
                 } else {
                     // Server loopback must obey the same gate: an echoed
                     // closed-gate mic would reenter the remote recording mix.
@@ -342,7 +397,7 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
                 if port.output.lock().unwrap().slots() < 19200 - 1920 {
                     break;
                 }
-                let mut speaker = client.pull_speaker_pcm(480);
+                client.render_into(480, &mut speaker);
                 let mut recorder = port.recorder.lock().unwrap();
                 for frame in speaker.chunks_exact_mut(2) {
                     let [local, recorded] = mic.pop_front().unwrap_or([0.0; 2]);
@@ -361,12 +416,16 @@ fn worker_loop(client: Weak<crate::MumbleClient>) {
                 }
                 drop(recorder);
                 if port.diagnostics.load(Ordering::Relaxed) {
-                    port.metrics.lock().unwrap().speaker_samples = speaker.clone();
+                    port.metrics
+                        .lock()
+                        .unwrap()
+                        .speaker_samples
+                        .clone_from(&speaker);
                 }
                 let mut producer = port.output.lock().unwrap();
                 if port.active.load(Ordering::Acquire) {
-                    for sample in speaker {
-                        let _ = producer.push(sample);
+                    if let Ok(chunk) = producer.write_chunk_uninit(speaker.len()) {
+                        chunk.fill_from_iter(speaker.iter().copied());
                     }
                 }
             }
@@ -388,9 +447,11 @@ mod tests {
         let mut consumer = port.input.lock().unwrap();
         let mut total = 0;
         let mut blocks = 0;
-        while let Ok(block) = consumer.pop() {
+        let mut samples = Vec::new();
+        while let Some(block) = consumer.pop(&mut samples) {
             assert_eq!((block.rate, block.target), (96000, 3));
-            assert!(block.samples[..block.len].iter().all(|&s| s == 0.5));
+            assert_eq!(samples.len(), block.len as usize);
+            assert!(samples.iter().all(|&s| s == 0.5));
             total += block.len;
             blocks += 1;
         }

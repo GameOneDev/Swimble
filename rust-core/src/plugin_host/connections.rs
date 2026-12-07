@@ -124,10 +124,11 @@ pub struct ConnSnapshot {
     pub synchronized: bool,
     /// Our own session id once known.
     pub local_session: Option<u32>,
-    /// All users including ourselves.
-    pub users: Vec<SnapUser>,
-    /// All channels including the root.
-    pub channels: Vec<SnapChannel>,
+    /// All users including ourselves, sorted by session. Entries are shared
+    /// between snapshots, so a one-user patch does not copy the others.
+    pub users: Vec<Arc<SnapUser>>,
+    /// All channels including the root (shared like `users`).
+    pub channels: Vec<Arc<SnapChannel>>,
     /// SHA-1 of the server certificate as lower-case hex (`getServerHash`).
     pub server_cert_sha1_hex: Option<String>,
     /// Server version `(major, minor, patch)` once known.
@@ -151,25 +152,34 @@ pub struct ConnSnapshot {
 
 impl ConnSnapshot {
     pub fn user(&self, session: u32) -> Option<&SnapUser> {
-        self.users.iter().find(|u| u.session == session)
+        self.users
+            .iter()
+            .find(|u| u.session == session)
+            .map(Arc::as_ref)
     }
 
     pub fn channel(&self, id: i32) -> Option<&SnapChannel> {
-        self.channels.iter().find(|c| c.id == id)
+        self.channels.iter().find(|c| c.id == id).map(Arc::as_ref)
     }
 
     /// Exact, case-sensitive lookup (Mumble semantics).
     pub fn user_by_name(&self, name: &str) -> Option<&SnapUser> {
-        self.users.iter().find(|u| u.name == name)
+        self.users.iter().find(|u| u.name == name).map(Arc::as_ref)
     }
 
     /// Exact, case-sensitive lookup (Mumble semantics).
     pub fn channel_by_name(&self, name: &str) -> Option<&SnapChannel> {
-        self.channels.iter().find(|c| c.name == name)
+        self.channels
+            .iter()
+            .find(|c| c.name == name)
+            .map(Arc::as_ref)
     }
 
     pub fn users_in_channel(&self, channel: i32) -> impl Iterator<Item = &SnapUser> {
-        self.users.iter().filter(move |u| u.channel_id == channel)
+        self.users
+            .iter()
+            .map(Arc::as_ref)
+            .filter(move |u| u.channel_id == channel)
     }
 
     /// True when the server is at least `major.minor` (unknown → false).
@@ -464,18 +474,18 @@ mod tests {
     #[test]
     fn snapshot_lookups_are_exact() {
         let snap = ConnSnapshot {
-            users: vec![SnapUser {
+            users: vec![Arc::new(SnapUser {
                 session: 3,
                 name: "Alice".into(),
                 channel_id: 1,
                 ..Default::default()
-            }],
-            channels: vec![SnapChannel {
+            })],
+            channels: vec![Arc::new(SnapChannel {
                 id: 1,
                 parent: Some(0),
                 name: "Lobby".into(),
                 ..Default::default()
-            }],
+            })],
             server_version: Some((1, 5, 0)),
             ..Default::default()
         };

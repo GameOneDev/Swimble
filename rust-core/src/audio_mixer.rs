@@ -107,23 +107,24 @@ impl Fetched {
 
 /// Three-phase render of one block for the client's mixer: decode (locked)
 /// → `onAudioSourceFetched` hooks (unlocked) → mix (locked) →
-/// `onAudioOutputAboutToPlay` hooks (unlocked) → queue (locked). Plugins never
-/// run under the mixer mutex. Without hooks for `conn` it is a single locked
-/// [`AudioMixer::render`].
+/// `onAudioOutputAboutToPlay` hooks (unlocked) → write to `out` (locked).
+/// Plugins never run under the mixer mutex. Without hooks for `conn` it is a
+/// single locked [`AudioMixer::render`]. Returns the number of interleaved
+/// samples written to the front of `out`.
 pub fn render_shared(
     mixer: &Mutex<AudioMixer>,
     frames: usize,
     deafened: bool,
     conn: Option<ConnId>,
-) {
+    out: &mut [f32],
+) -> usize {
     let lock = || mixer.lock().unwrap_or_else(|e| e.into_inner());
     let hooked = conn.filter(|&c| {
         audio_hooks::has_hooks(c, HookKind::SourceFetched)
             || audio_hooks::has_hooks(c, HookKind::OutputAboutToPlay)
     });
     let Some(conn) = hooked else {
-        lock().render(frames, deafened);
-        return;
+        return lock().render(frames, deafened, out);
     };
     let mut fetched = lock().render_decode(frames);
     for u in fetched.active_mut() {
@@ -146,7 +147,7 @@ pub fn render_shared(
     audio_hooks::on_audio_output_about_to_play(conn, &mut mix, 2, SAMPLE_RATE);
     // Charge each plugin its source + output time for this block, once.
     audio_hooks::end_render_frame(conn);
-    lock().push_output(mix, deafened);
+    lock().push_output(mix, deafened, out)
 }
 
 pub struct UserAudioState {
@@ -215,7 +216,6 @@ pub struct AudioMixer {
     encoder: opus::Encoder,
     mic_accumulator: Vec<f32>,
     users: HashMap<u32, UserAudioState>,
-    speaker_producer: rtrb::Producer<f32>,
     mic_sequence: u64,
     mic_active: bool,
     spatial: bool,
@@ -227,6 +227,8 @@ pub struct AudioMixer {
     pub distance_settings: [f32; 4],
     self_priority_talking: bool,
     render_buffer: Vec<f32>,
+    /// Opus decode output of `render_decode`, reused across users and renders.
+    decode_scratch: Box<[f32]>,
     /// Frames rendered by the last `render_mix`.
     render_frames: usize,
     /// Reusable per-user buffers of the three-phase render.
@@ -240,7 +242,7 @@ pub struct AudioMixer {
 }
 
 impl AudioMixer {
-    pub fn new(speaker_producer: rtrb::Producer<f32>) -> Result<Self, opus::Error> {
+    pub fn new() -> Result<Self, opus::Error> {
         let mut encoder =
             opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip)?;
         let _ = encoder.set_bitrate(opus::Bitrate::Bits(BITRATE_BPS));
@@ -249,7 +251,6 @@ impl AudioMixer {
             encoder,
             mic_accumulator: Vec::with_capacity(FRAME_SIZE * 4),
             users: HashMap::new(),
-            speaker_producer,
             mic_sequence: 0,
             mic_active: false,
             spatial: false,
@@ -261,6 +262,7 @@ impl AudioMixer {
             distance_settings: [1.0, 50.0, 0.0, 0.25],
             self_priority_talking: false,
             render_buffer: vec![0.0; 16384],
+            decode_scratch: vec![0.0; 5760 * 2].into_boxed_slice(),
             render_frames: 0,
             fetch_pool: Vec::new(),
             output_scratch: Vec::with_capacity(16384),
@@ -557,12 +559,13 @@ impl AudioMixer {
     /// Stereo interleaved 48kHz output, summing concurrent speakers once per block.
     /// Render only on hardware demand: no mixer timer or work while disconnected.
     /// Single-lock variant without plugin hooks (see [`render_shared`]).
-    pub fn render(&mut self, frames: usize, deafened: bool) {
+    /// Returns the number of interleaved samples written to `out`.
+    pub fn render(&mut self, frames: usize, deafened: bool, out: &mut [f32]) -> usize {
         let fetched = self.render_decode(frames);
         self.render_mix(&fetched);
         self.recycle(fetched);
         let frames = self.render_frames;
-        self.push_output_from_buffer(frames, deafened);
+        self.write_output_from_buffer(frames, deafened, out)
     }
 
     /// Phase 1 (locked): update gains/priming, decode and take up to
@@ -609,12 +612,13 @@ impl AudioMixer {
         };
         std::mem::swap(&mut fetched.users, &mut self.fetch_pool);
         let mut slot = 0;
+        // Only `pcm[..count * ch]` written by the decoder is ever read.
+        let pcm = &mut self.decode_scratch;
         for u in self.users.values_mut() {
             if !u.primed {
                 continue;
             }
             let ch = u.channels;
-            let mut pcm = [0.0f32; 5760 * 2];
             while u.jitter_queue.len() < frames * ch {
                 let Some(mut next) = u.sequence else { break };
                 // Packets behind the play position can never be played;
@@ -762,25 +766,27 @@ impl AudioMixer {
         out
     }
 
-    /// Phase 5 (locked): soft-clip and queue a (hook-processed) mix.
-    pub fn push_output(&mut self, mix: Vec<f32>, deafened: bool) {
-        for &sample in &mix {
-            let s = if deafened || !sample.is_finite() {
+    /// Phase 5 (locked): soft-clip a (hook-processed) mix into `out`.
+    /// Returns the number of samples written.
+    pub fn push_output(&mut self, mix: Vec<f32>, deafened: bool, out: &mut [f32]) -> usize {
+        let n = mix.len().min(out.len());
+        for (dst, &sample) in out[..n].iter_mut().zip(&mix) {
+            *dst = if deafened || !sample.is_finite() {
                 0.0
             } else {
                 soft_clip(sample)
             };
-            let _ = self.speaker_producer.push(s);
         }
         self.output_scratch = mix;
+        n
     }
 
-    fn push_output_from_buffer(&mut self, frames: usize, deafened: bool) {
-        for &sample in &self.render_buffer[..frames * 2] {
-            let _ = self
-                .speaker_producer
-                .push(if deafened { 0.0 } else { soft_clip(sample) });
+    fn write_output_from_buffer(&self, frames: usize, deafened: bool, out: &mut [f32]) -> usize {
+        let n = (frames * 2).min(out.len());
+        for (dst, &sample) in out[..n].iter_mut().zip(&self.render_buffer) {
+            *dst = if deafened { 0.0 } else { soft_clip(sample) };
         }
+        n
     }
 
     /// Mic PCM before encoding: run the `onAudioInput` hooks of `conn` (as
@@ -855,9 +861,33 @@ fn soft_clip(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> (AudioMixer, rtrb::Consumer<f32>) {
-        let (p, c) = rtrb::RingBuffer::new(20000);
-        (AudioMixer::new(p).unwrap(), c)
+    /// Collects everything the mixer writes, in order (the speaker output).
+    #[derive(Default)]
+    struct Sink(VecDeque<f32>);
+    impl Sink {
+        fn pop(&mut self) -> Result<f32, ()> {
+            self.0.pop_front().ok_or(())
+        }
+        fn collect(&mut self, frames: usize, write: impl FnOnce(&mut [f32]) -> usize) {
+            let mut out = vec![0.0; frames * 2];
+            let n = write(&mut out);
+            self.0.extend(&out[..n]);
+        }
+        fn render(&mut self, m: &mut AudioMixer, frames: usize, deafened: bool) {
+            self.collect(frames, |out| m.render(frames, deafened, out));
+        }
+        fn shared(
+            &mut self,
+            m: &Mutex<AudioMixer>,
+            frames: usize,
+            deafened: bool,
+            conn: Option<ConnId>,
+        ) {
+            self.collect(frames, |out| render_shared(m, frames, deafened, conn, out));
+        }
+    }
+    fn fixture() -> (AudioMixer, Sink) {
+        (AudioMixer::new().unwrap(), Sink::default())
     }
     fn speaker(id: u32, sample: f32) -> UserAudioState {
         let mut u = UserAudioState::new(id).unwrap();
@@ -872,7 +902,7 @@ mod tests {
         m.users.insert(1, speaker(1, 0.4));
         m.set_user_local_volume(1, 0.0);
         assert_eq!(m.user_volume(1), Some(0.0));
-        m.render(480, false);
+        c.render(&mut m, 480, false);
         for _ in 0..960 {
             assert_eq!(c.pop().unwrap(), 0.0);
         }
@@ -884,7 +914,7 @@ mod tests {
             .extend(std::iter::repeat_n(0.4, 960));
         m.users.get_mut(&1).unwrap().volume_adjustment = 0.5;
         m.set_user_local_volume(1, 1.0);
-        m.render(480, false);
+        c.render(&mut m, 480, false);
         for _ in 0..960 {
             assert!((c.pop().unwrap() - 0.2).abs() < 1e-6);
         }
@@ -894,11 +924,11 @@ mod tests {
         let (mut m, mut c) = fixture();
         m.users.insert(1, speaker(1, 0.2));
         m.users.insert(2, speaker(2, 0.3));
-        m.render(480, false);
+        c.render(&mut m, 480, false);
         for _ in 0..960 {
             assert!((c.pop().unwrap() - 0.5).abs() < 1e-6);
         }
-        m.render(480, true);
+        c.render(&mut m, 480, true);
         for _ in 0..960 {
             assert_eq!(c.pop().unwrap(), 0.0);
         }
@@ -908,7 +938,7 @@ mod tests {
         let (mut m, mut c) = fixture();
         m.spatial = true;
         m.users.insert(1, speaker(1, 0.5));
-        m.render(1, false);
+        c.render(&mut m, 1, false);
         let l = c.pop().unwrap();
         let r = c.pop().unwrap();
         assert!((l - r).abs() > 0.01);
@@ -979,9 +1009,9 @@ mod tests {
         let user = mixer.users.get_mut(&1).unwrap();
         user.primed = true;
         user.sequence = Some(0);
-        mixer.render(2880, false);
+        output.render(&mut mixer, 2880, false);
         assert_eq!(mixer.users[&1].sequence, Some(6));
-        mixer.render(960, false);
+        output.render(&mut mixer, 960, false);
         assert_eq!(mixer.users[&1].sequence, Some(8));
         assert!(output.pop().is_ok());
     }
@@ -1022,7 +1052,7 @@ mod tests {
         let user = mixer.users.get_mut(&1).unwrap();
         user.primed = true;
         user.sequence = Some(0);
-        mixer.render(960 * 5, false);
+        output.render(&mut mixer, 960 * 5, false);
         let (mut left, mut right) = (0.0f32, 0.0f32);
         let mut i = 0;
         while let Ok(sample) = output.pop() {
@@ -1038,7 +1068,7 @@ mod tests {
     }
     #[test]
     fn packets_behind_the_play_position_are_dropped() {
-        let (mut mixer, _output) = fixture();
+        let (mut mixer, mut output) = fixture();
         let mut encoder =
             opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
         let mut buffer = [0u8; 1024];
@@ -1065,7 +1095,7 @@ mod tests {
         let user = mixer.users.get_mut(&1).unwrap();
         user.primed = true;
         user.sequence = Some(0);
-        mixer.render(1920, false);
+        output.render(&mut mixer, 1920, false);
         assert!(mixer.users[&1].packets.is_empty());
     }
     #[test]
@@ -1122,7 +1152,7 @@ mod tests {
             output: None,
             budget: Arc::default(),
         }]);
-        render_shared(mixer, 480, false, Some(ConnId(77)));
+        c.shared(mixer, 480, false, Some(ConnId(77)));
         assert!(LOCK_WAS_FREE.load(Ordering::SeqCst));
         for _ in 0..960 {
             assert!((c.pop().unwrap() - 0.2).abs() < 1e-6);
@@ -1136,7 +1166,7 @@ mod tests {
             .unwrap()
             .jitter_queue
             .extend(std::iter::repeat_n(0.4, 480));
-        render_shared(mixer, 480, false, Some(ConnId(78)));
+        c.shared(mixer, 480, false, Some(ConnId(78)));
         for _ in 0..960 {
             assert!((c.pop().unwrap() - 0.4).abs() < 1e-6);
         }
@@ -1158,7 +1188,7 @@ mod tests {
         let mut mix = m.take_mix();
         assert_eq!(mix.len(), 960);
         mix[0] = f32::NAN;
-        m.push_output(mix, false);
+        c.collect(480, |out| m.push_output(mix, false, out));
         assert_eq!(c.pop().unwrap(), 0.0);
         for _ in 1..960 {
             assert!((c.pop().unwrap() - 0.4).abs() < 1e-6);
@@ -1168,7 +1198,7 @@ mod tests {
             .unwrap()
             .jitter_queue
             .extend(std::iter::repeat_n(0.4, 480));
-        render_shared(&Mutex::new(m), 480, true, None);
+        c.shared(&Mutex::new(m), 480, true, None);
         for _ in 0..960 {
             assert_eq!(c.pop().unwrap(), 0.0);
         }
@@ -1260,7 +1290,7 @@ mod tests {
         let (mut m, mut c) = fixture();
         m.users.insert(9, speaker(9, 0.4));
         let mixer = Mutex::new(m);
-        render_shared(&mixer, 480, false, Some(fx.conn));
+        c.shared(&mixer, 480, false, Some(fx.conn));
         assert_eq!(fx.counter("fixture_source_calls"), 1);
         assert_eq!(fx.counter("fixture_last_user"), 9);
         // Buffered speech of a user no longer flagged talking is still speech
@@ -1278,17 +1308,17 @@ mod tests {
         ));
         assert_eq!(pcm, [-0.25; 4]);
         // Silence (no primed users) still reaches the output hook.
-        render_shared(&mixer, 480, false, Some(fx.conn));
+        c.shared(&mixer, 480, false, Some(fx.conn));
         assert_eq!(fx.counter("fixture_output_calls"), 2);
         // Toggling the audio-hook switch removes it.
         fx.plugin.set_audio_hooks_enabled(false);
         // Off plugin-main the rebuild is posted to plugin-main; flush it.
         plugin_main().call_api(|| ()).unwrap();
-        render_shared(&mixer, 480, false, Some(fx.conn));
+        c.shared(&mixer, 480, false, Some(fx.conn));
         assert_eq!(fx.counter("fixture_output_calls"), 2);
         fx.plugin.set_audio_hooks_enabled(true);
         plugin_main().call_api(|| ()).unwrap();
-        render_shared(&mixer, 480, false, Some(fx.conn));
+        c.shared(&mixer, 480, false, Some(fx.conn));
         assert_eq!(fx.counter("fixture_output_calls"), 3);
         // Disabled plugins are dropped from the hook list.
         let id = fx.plugin.id;
@@ -1304,13 +1334,13 @@ mod tests {
         let (m, mut c) = fixture();
         let mixer = Mutex::new(m);
         for _ in 0..OVERRUN_LIMIT {
-            render_shared(&mixer, 480, false, Some(fx.conn));
+            c.shared(&mixer, 480, false, Some(fx.conn));
             while c.pop().is_ok() {}
         }
         assert!(budget(fx.plugin.id).unwrap().bypassed());
         assert_eq!(fx.counter("fixture_calls"), OVERRUN_LIMIT as i32);
         // Bypassed: no further calls and the mix is untouched (no +0.25).
-        render_shared(&mixer, 480, false, Some(fx.conn));
+        c.shared(&mixer, 480, false, Some(fx.conn));
         for _ in 0..960 {
             assert_eq!(c.pop().unwrap(), 0.0);
         }
@@ -1337,7 +1367,7 @@ mod tests {
                 let mixer = Mutex::new(m);
                 let mut mic = vec![0.1f32; 480];
                 while !stop.load(Ordering::SeqCst) {
-                    render_shared(&mixer, 480, false, Some(conn));
+                    c.shared(&mixer, 480, false, Some(conn));
                     AudioMixer::process_capture(Some(conn), &mut mic, true);
                     while c.pop().is_ok() {}
                 }
@@ -1392,7 +1422,7 @@ mod tests {
         let mut mic = vec![0.1f32; 480];
         for _ in 0..OVERRUN_LIMIT {
             AudioMixer::process_capture(Some(ConnId(79)), &mut mic, true);
-            render_shared(&mixer, 480, false, Some(ConnId(79)));
+            c.shared(&mixer, 480, false, Some(ConnId(79)));
             AudioMixer::process_capture(Some(ConnId(79)), &mut mic, false);
             while c.pop().is_ok() {}
         }
@@ -1413,7 +1443,7 @@ mod tests {
             for u in m.users.values_mut() {
                 u.jitter_queue.extend(std::iter::repeat_n(0.02, 480));
             }
-            m.render(480, false);
+            c.render(&mut m, 480, false);
             while c.pop().is_ok() {}
         }
         eprintln!(

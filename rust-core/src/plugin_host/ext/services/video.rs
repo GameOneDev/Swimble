@@ -201,10 +201,12 @@ impl Drop for Surface {
 }
 
 impl Surface {
+    /// An empty pooled buffer with room for `len` bytes (not zero-filled:
+    /// the caller appends every byte).
     fn take_buffer(&self, len: usize) -> Vec<u8> {
         let mut v = self.pool_rx.try_recv().unwrap_or_default();
         v.clear();
-        v.resize(len, 0);
+        v.reserve(len);
         v
     }
 
@@ -525,14 +527,13 @@ fn push_pixel_buffer_impl(
     SWIMBLE_UNSUPPORTED
 }
 
-/// Copy `rows` rows of `width` bytes from a plane with `stride`.
+/// Append `rows` rows of `width` bytes from a plane with `stride`.
 ///
 /// # Safety
 /// `src` must cover `(rows - 1) * stride + width` readable bytes.
-unsafe fn copy_plane(dst: &mut [u8], src: *const u8, stride: usize, width: usize, rows: usize) {
+unsafe fn copy_plane(dst: &mut Vec<u8>, src: *const u8, stride: usize, width: usize, rows: usize) {
     for r in 0..rows {
-        let row = std::slice::from_raw_parts(src.add(r * stride), width);
-        dst[r * width..(r + 1) * width].copy_from_slice(row);
+        dst.extend_from_slice(std::slice::from_raw_parts(src.add(r * stride), width));
     }
 }
 
@@ -578,13 +579,9 @@ unsafe extern "C" fn push_i420(
             return SWIMBLE_UNSUPPORTED;
         }
         let mut data = s.take_buffer(w * h + 2 * cw * ch);
-        {
-            let (yd, rest) = data.split_at_mut(w * h);
-            let (ud, vd) = rest.split_at_mut(cw * ch);
-            copy_plane(yd, y, sy, w, h);
-            copy_plane(ud, u, su, cw, ch);
-            copy_plane(vd, v, sv, cw, ch);
-        }
+        copy_plane(&mut data, y, sy, w, h);
+        copy_plane(&mut data, u, su, cw, ch);
+        copy_plane(&mut data, v, sv, cw, ch);
         s.push(Frame::I420(I420Frame {
             width,
             height,

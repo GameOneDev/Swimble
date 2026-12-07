@@ -1099,48 +1099,48 @@ mod tests {
             s.server_version = Some((1, 5, 0));
             s.server_cert_sha1_hex = Some("abcdef0123".into());
             s.channels = vec![
-                SnapChannel {
+                Arc::new(SnapChannel {
                     id: 0,
                     name: "Root".into(),
                     ..Default::default()
-                },
-                SnapChannel {
+                }),
+                Arc::new(SnapChannel {
                     id: 3,
                     parent: Some(0),
                     name: "Lobby".into(),
                     description: BlobState::Known("<i>hi</i>".into()),
                     ..Default::default()
-                },
-                SnapChannel {
+                }),
+                Arc::new(SnapChannel {
                     id: 4,
                     parent: Some(0),
                     name: "Secret".into(),
                     description: BlobState::Unsynchronized,
                     ..Default::default()
-                },
+                }),
             ];
             s.users = vec![
-                SnapUser {
+                Arc::new(SnapUser {
                     session: ME,
                     name: "Me".into(),
                     channel_id: 0,
                     cert_hash: "11aa".into(),
                     ..Default::default()
-                },
-                SnapUser {
+                }),
+                Arc::new(SnapUser {
                     session: BOB,
                     name: "Bob".into(),
                     channel_id: 3,
                     comment: BlobState::Known("bob's comment".into()),
                     ..Default::default()
-                },
-                SnapUser {
+                }),
+                Arc::new(SnapUser {
                     session: CAROL,
                     name: "carol".into(),
                     channel_id: 3,
                     comment: BlobState::Unsynchronized,
                     ..Default::default()
-                },
+                }),
             ];
         });
     }
@@ -2198,10 +2198,10 @@ mod tests {
     #[test]
     fn validate_plugin_data_helper() {
         let mut snap = ConnSnapshot::default();
-        snap.users.push(SnapUser {
+        snap.users.push(Arc::new(SnapUser {
             session: 5,
             ..Default::default()
-        });
+        }));
         snap.server_version = Some((1, 5, 0));
         assert_eq!(validate_plugin_data(&snap, &[5], 1000, 100), Ok(()));
         assert_eq!(

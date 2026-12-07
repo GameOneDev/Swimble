@@ -88,29 +88,29 @@ impl Env {
             s.server_version = Some((1, 5, 0));
             s.title = "Test server".into();
             s.users = vec![
-                SnapUser {
+                Arc::new(SnapUser {
                     session: 1,
                     name: "me".into(),
                     ..Default::default()
-                },
-                SnapUser {
+                }),
+                Arc::new(SnapUser {
                     session: 2,
                     name: "bob".into(),
                     ..Default::default()
-                },
+                }),
             ];
             s.channels = vec![
-                SnapChannel {
+                Arc::new(SnapChannel {
                     id: 0,
                     name: "Root".into(),
                     ..Default::default()
-                },
-                SnapChannel {
+                }),
+                Arc::new(SnapChannel {
                     id: 1,
                     parent: Some(0),
                     name: "Lobby".into(),
                     ..Default::default()
-                },
+                }),
             ];
         });
         let dynconn: Arc<dyn HostConnection> = conn.clone();

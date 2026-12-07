@@ -275,10 +275,10 @@ mod tests {
     #[test]
     fn validation_order() {
         let mut snap = ConnSnapshot::default();
-        snap.users.push(SnapUser {
+        snap.users.push(Arc::new(SnapUser {
             session: 5,
             ..Default::default()
-        });
+        }));
         snap.server_version = Some((1, 5, 0));
         assert_eq!(validate_plugin_data(&snap, &[5], 1000, 100), Ok(()));
         assert_eq!(
@@ -309,14 +309,14 @@ mod tests {
             s.synchronized = true;
             s.server_version = Some((1, 5, 0));
             s.users = vec![
-                SnapUser {
+                Arc::new(SnapUser {
                     session: 1,
                     ..Default::default()
-                },
-                SnapUser {
+                }),
+                Arc::new(SnapUser {
                     session: 2,
                     ..Default::default()
-                },
+                }),
             ];
         });
         let a_dyn: Arc<dyn HostConnection> = a.clone();
