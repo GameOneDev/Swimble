@@ -889,6 +889,9 @@ impl PluginManagerFfi {
     /// Key event from the focused-window monitor (`kVK_*` code). Delivered to
     /// plugins that opted in to keyboard events.
     pub fn report_key_event(&self, kvk: u16, pressed: bool) {
+        if !crate::plugin_host::has_plugins() {
+            return;
+        }
         if let Some(code) = keycodes::mumble_keycode_for_kvk(kvk) {
             manager().events.post(HostEvent::KeyEvent { code, pressed });
         }
@@ -901,6 +904,9 @@ impl PluginManagerFfi {
 
     /// App moved to foreground/background.
     pub fn set_app_foreground(&self, foreground: bool) {
+        if !crate::plugin_host::has_plugins() {
+            return;
+        }
         manager().events.post(HostEvent::AppState { foreground });
     }
 

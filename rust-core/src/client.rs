@@ -783,10 +783,10 @@ impl MumbleClient {
                                         let mut state = state_arc.write().unwrap();
                                         let is_new = cstate.channel_id.map(|cid| !state.channels.contains_key(&cid)).unwrap_or(false);
                                         let prev_name = cstate.channel_id.and_then(|cid| state.channels.get(&cid).map(|c| c.name.clone()));
-                                        let prev = cstate.channel_id.and_then(|cid| state.channels.get(&cid).cloned()
+                                        let prev = cstate.channel_id.filter(|_| crate::plugin_host::has_plugins()).and_then(|cid| state.channels.get(&cid).cloned()
                                             .map(|c| (c, state.channel_blobs.get(&cid).cloned().unwrap_or_default())));
                                         state.update_channel(cstate.clone());
-                                        let host_events = match (hc_task.id(), cstate.channel_id) {
+                                        let host_events = match (hc_task.id().filter(|_| crate::plugin_host::has_plugins()), cstate.channel_id) {
                                             (Some(conn), Some(cid)) => match state.channels.get(&cid) {
                                                 Some(now) => {
                                                     let blobs = state.channel_blobs.get(&cid).cloned().unwrap_or_default();
@@ -924,7 +924,11 @@ impl MumbleClient {
                                             (light, blob_changes)
                                         });
                                         let prev_user = prev.as_ref().map(|(u, _)| u);
-                                        let prev_blobs = state.user_blobs.get(&session).cloned().unwrap_or_default();
+                                        let prev_blobs = if crate::plugin_host::has_plugins() {
+                                            state.user_blobs.get(&session).cloned().unwrap_or_default()
+                                        } else {
+                                            Default::default()
+                                        };
                                         let is_synced = state.is_synced;
                                         let target_name = prev_user.map(|u| u.name.clone())
                                             .or_else(|| ustate.name.clone())
@@ -1036,7 +1040,7 @@ impl MumbleClient {
                                         }
 
                                         state.update_user(ustate);
-                                        let host_events = match (hc_task.id(), state.users.get(&session)) {
+                                        let host_events = match (hc_task.id().filter(|_| crate::plugin_host::has_plugins()), state.users.get(&session)) {
                                             (Some(conn), Some(now_user)) => {
                                                 let blobs = state.user_blobs.get(&session).cloned().unwrap_or_default();
                                                 let prev = prev.as_ref().map(|(u, changes)| (u, &prev_blobs, *changes));
@@ -2893,6 +2897,9 @@ pub(crate) const SERVER_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Post a host event (never blocks; call with no lock held).
 fn post_host_event(ev: HostEvent) {
+    if !crate::plugin_host::has_plugins() {
+        return;
+    }
     crate::plugin_host::manager().events.post(ev);
 }
 
@@ -3617,7 +3624,7 @@ impl ClientHostConn {
     }
 
     pub(crate) fn post_all(&self, events: Vec<HostEvent>) {
-        if self.id().is_none() || self.live().is_err() {
+        if !crate::plugin_host::has_plugins() || self.id().is_none() || self.live().is_err() {
             return;
         }
         for ev in events {

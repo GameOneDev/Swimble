@@ -57,7 +57,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -674,6 +674,19 @@ pub(crate) fn mumble_feature_names(features: u32) -> Vec<String> {
     names
 }
 
+/// Number of plugins in the manager's map (initializing, active or shutting
+/// down). Producers check [`has_plugins`] so that with nothing loaded they
+/// skip building and queueing host events; such events would be dropped by
+/// `dispatch_event` anyway, which only delivers to active plugins.
+static LOADED_PLUGINS: AtomicUsize = AtomicUsize::new(0);
+
+/// True when at least one plugin is loaded (see [`LOADED_PLUGINS`]). Cheap,
+/// lock-free, and does not initialize the manager.
+#[inline]
+pub fn has_plugins() -> bool {
+    LOADED_PLUGINS.load(Ordering::Acquire) != 0
+}
+
 pub fn manager() -> &'static PluginManager {
     static MANAGER: OnceLock<PluginManager> = OnceLock::new();
     MANAGER.get_or_init(|| {
@@ -1052,7 +1065,11 @@ impl PluginManager {
                 .audio_conn
                 .store(active.map_or(ConnId::NONE, ConnId::raw), Ordering::Release);
         }
-        self.plugins.write().insert(id, Arc::clone(&plugin));
+        {
+            let mut plugins = self.plugins.write();
+            plugins.insert(id, Arc::clone(&plugin));
+            LOADED_PLUGINS.store(plugins.len(), Ordering::Release);
+        }
 
         if req.extension_allowed {
             match ext::try_attach(&plugin.symbols, id, &plugin.key, plugin.granted_caps()) {
@@ -1067,7 +1084,11 @@ impl PluginManager {
             .init
             .map_or(ErrorCode::OK, |f| unsafe { f(id.raw()) });
         if code != ErrorCode::OK {
-            self.plugins.write().remove(&id);
+            {
+                let mut plugins = self.plugins.write();
+                plugins.remove(&id);
+                LOADED_PLUGINS.store(plugins.len(), Ordering::Release);
+            }
             // Take the attachment in its own statement: the guard must not
             // live across the plugin callback in `detach`.
             let att = plugin.ext.lock().take();
@@ -1124,7 +1145,11 @@ impl PluginManager {
             // SAFETY: plugin export, plugin-main.
             unsafe { f() };
         }
-        self.plugins.write().remove(&id);
+        {
+            let mut plugins = self.plugins.write();
+            plugins.remove(&id);
+            LOADED_PLUGINS.store(plugins.len(), Ordering::Release);
+        }
         // Own statement: no lock may be held while services stop and the
         // plugin's on_detach runs (capture stop waits for sink callbacks).
         let att = plugin.ext.lock().take();
