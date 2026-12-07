@@ -52,6 +52,8 @@ targets:
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
       - sdk: IOSurface.framework
+      # System Picture in Picture for plugin video.
+      - sdk: AVKit.framework
       - framework: Generated/libmumble_core.a
         embed: false
     settings:

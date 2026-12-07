@@ -27,7 +27,12 @@ public struct VideoSurfaceView: View {
 
     public var body: some View {
         let registry = VideoSurfaceRegistry.shared
-        if let surface, surface != 0, !registry.endedSurfaces.contains(surface) {
+        if let surface, surface != 0, !registry.endedSurfaces.contains(surface),
+           SystemPictureInPicture.shared.isShowing(surface) {
+            // Playing in system PiP: the PiP manager owns the only renderer.
+            PictureInPicturePlaceholder(surface: surface, compact: true)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+        } else if let surface, surface != 0, !registry.endedSurfaces.contains(surface) {
             let info = registry.surfaces[surface]
             VideoSurfaceLayerView(surface: surface,
                                   orientation: registry.orientations[surface] ?? .identity,
@@ -89,6 +94,20 @@ final class VideoSurfaceNSView: NSView {
     private var orientation = VideoOrientation.identity
     private var occlusionObserver: NSObjectProtocol?
     private var attached = false
+
+    /// The display layer, for system Picture in Picture
+    /// (`AVPictureInPictureController.ContentSource`).
+    var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer { displayLayer }
+
+    /// Picture in Picture: report the surface as visible at this size,
+    /// whatever the hosting window's occlusion or this view's own size (the
+    /// source view of system PiP lives in a tiny helper panel, while the
+    /// picture is shown in the system PiP window).
+    var visibilityOverride: VideoSurfaceVisibilityOverride? {
+        didSet {
+            if visibilityOverride != oldValue { reportVisibility() }
+        }
+    }
 
     private var viewKey: ObjectIdentifier { ObjectIdentifier(self) }
 
@@ -221,6 +240,13 @@ final class VideoSurfaceNSView: NSView {
 
     private func reportVisibility() {
         guard attached else { return }
+        if let visibilityOverride {
+            VideoSurfaceRegistry.shared.updateView(viewKey, surface: surface, visible: true,
+                                                   width: visibilityOverride.width,
+                                                   height: visibilityOverride.height,
+                                                   scale: visibilityOverride.scale)
+            return
+        }
         let size = bounds.size
         let onScreen = window?.occlusionState.contains(.visible) ?? false
         let visible = onScreen && !isHiddenOrHasHiddenAncestor && size.width >= 1 && size.height >= 1
@@ -229,4 +255,11 @@ final class VideoSurfaceNSView: NSView {
                                                height: UInt32(max(0, size.height.rounded())),
                                                scale: Double(window?.backingScaleFactor ?? 1))
     }
+}
+
+/// A forced visibility report (sizes in points, `scale` = pixels per point).
+struct VideoSurfaceVisibilityOverride: Equatable {
+    var width: UInt32
+    var height: UInt32
+    var scale: Double
 }

@@ -179,6 +179,17 @@ struct SUIVideoPlayerView: View {
                 .help("Settings")
                 .accessibilityLabel("Settings")
             }
+            if showsPictureInPictureButton {
+                let inPiP = SystemPictureInPicture.shared.isShowing(node.surfaceId)
+                Button {
+                    togglePictureInPicture()
+                } label: {
+                    VideoPlayerButtonLabel(symbol: inPiP ? "pip.exit" : "pip.enter", large: isFullscreen)
+                }
+                .buttonStyle(.plain)
+                .help(inPiP ? "Exit Picture in Picture" : "Picture in Picture")
+                .accessibilityLabel(inPiP ? "Exit Picture in Picture" : "Picture in Picture")
+            }
             Button {
                 toggleFullscreen()
             } label: {
@@ -290,6 +301,27 @@ struct SUIVideoPlayerView: View {
         }
     }
 
+    // MARK: Picture in Picture
+
+    /// Inline only (the full-screen player has its own window to leave first),
+    /// for a live surface, on Macs that support system PiP.
+    private var showsPictureInPictureButton: Bool {
+        guard !isFullscreen, SystemPictureInPicture.isSupported, let surface = node.surfaceId, surface != 0 else { return false }
+        return !VideoSurfaceRegistry.shared.endedSurfaces.contains(surface)
+    }
+
+    private func togglePictureInPicture() {
+        let pip = SystemPictureInPicture.shared
+        guard let surface = node.surfaceId else { return }
+        if pip.isShowing(surface) {
+            pip.stop(restore: true)
+            return
+        }
+        fullscreen?.close()
+        let title = node.string("title") ?? VideoSurfaceRegistry.shared.surfaces[surface]?.label
+        pip.start(surface: surface, title: title, origin: NSApp.keyWindow)
+    }
+
     // MARK: Fullscreen
 
     private func toggleFullscreen() {
@@ -318,7 +350,12 @@ private struct VideoPlayerSurface: View {
 
     var body: some View {
         let registry = VideoSurfaceRegistry.shared
-        if let surface, surface != 0, !registry.endedSurfaces.contains(surface) {
+        if let surface, surface != 0, !registry.endedSurfaces.contains(surface),
+           SystemPictureInPicture.shared.isShowing(surface) {
+            // Playing in system PiP: let go of this layer (like the inline
+            // player does for its full-screen window).
+            PictureInPicturePlaceholder(surface: surface)
+        } else if let surface, surface != 0, !registry.endedSurfaces.contains(surface) {
             VideoSurfaceLayerView(surface: surface,
                                   orientation: registry.orientations[surface] ?? .identity,
                                   fill: fill)
@@ -355,6 +392,7 @@ private struct VideoPlayerFrame: ViewModifier {
                     .aspectRatio(CGFloat(aspect), contentMode: .fit)
                     .frame(minWidth: 120, minHeight: 68)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .modifier(StageLetterboxReporting(surface: node.surfaceId, aspect: aspect))
             } else {
                 content
                     .aspectRatio(CGFloat(aspect), contentMode: fill ? .fill : .fit)

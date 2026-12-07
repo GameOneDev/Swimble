@@ -151,6 +151,7 @@ public final class VideoSurfaceRegistry {
         lastReports.removeValue(forKey: surface)
         endedSurfaces.insert(surface)
         VideoFrameRouter.shared.end(surface: surface)
+        SystemPictureInPicture.shared.surfaceEnded(surface)
     }
 
     /// Every surface of a plugin ended (the plugin was disabled or removed).

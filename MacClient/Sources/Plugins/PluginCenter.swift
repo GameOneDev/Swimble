@@ -750,6 +750,7 @@ public final class PluginCenter {
 
     /// A store connected or disconnected: refresh focus, local mutes and the title plugins see.
     public func connectionChanged(store: MumbleStore) {
+        SystemPictureInPicture.shared.connectionChanged(store: store)
         guard let manager else { return }
         if GlobalPTT.shared.activeStore === store || GlobalPTT.shared.activeStore == nil { focusDidChange(to: store) }
         if let conn = store.client?.pluginConnectionId() {

@@ -1,0 +1,621 @@
+import SwiftUI
+import AppKit
+import AVFoundation
+import AVKit
+import CoreMedia
+
+// MARK: - System Picture in Picture (macOS)
+//
+// Plays one plugin video surface in the system Picture in Picture window
+// (AVPictureInPictureController with an AVSampleBufferDisplayLayer content
+// source). The manager, not the view that started it, owns the source layer:
+// it lives in a `VideoSurfaceNSView` hosted by a tiny borderless helper panel,
+// so PiP keeps running when the stage or server window is closed, minimized
+// or the app goes to the background.
+//
+// The source view is attached to `VideoFrameRouter` like any other surface
+// view, and reports the surface to `VideoSurfaceRegistry` as visible at the
+// PiP window's render size (a visibility override: the helper panel's own
+// occlusion and size never count), so the plugin keeps sending frames.
+//
+// While a surface plays in PiP, inline views of it (`VideoSurfaceView`,
+// `SUIVideoPlayerView`) show `PictureInPicturePlaceholder` and release their
+// own layers, as the player does for its full-screen window.
+
+@Observable
+@MainActor
+final class SystemPictureInPicture {
+    static let shared = SystemPictureInPicture()
+
+    /// Whether this Mac supports system PiP at all.
+    static var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
+
+    /// How long to wait for `isPictureInPicturePossible` before giving up.
+    static let startTimeout: Duration = .seconds(3)
+
+    enum Phase: Equatable {
+        case idle
+        /// Waiting for AVKit to allow starting.
+        case starting(UInt64)
+        /// The surface shows in the system PiP window.
+        case active(UInt64)
+
+        var surface: UInt64? {
+            switch self {
+            case .idle: return nil
+            case .starting(let surface), .active(let surface): return surface
+            }
+        }
+    }
+
+    private(set) var phase: Phase = .idle
+
+    @ObservationIgnored private var session: SystemPictureInPictureSession?
+
+    private init() {}
+
+    /// Whether inline views of `surface` must give way to PiP (starting or active).
+    func isShowing(_ surface: UInt64?) -> Bool {
+        guard let surface, surface != 0 else { return false }
+        return phase.surface == surface
+    }
+
+    var isActive: Bool {
+        if case .active = phase { return true }
+        return false
+    }
+
+    /// Play `surface` in system PiP, replacing any running PiP. `origin` is
+    /// the window to bring back when the user presses the PiP window's
+    /// restore button; `stageWindow` the plugin stage window it came from.
+    /// `completion` reports whether PiP started (false: unsupported, the
+    /// surface ended, AVKit never allowed it within the timeout, or it failed).
+    func start(surface: UInt64,
+               title: String?,
+               origin: NSWindow?,
+               stageWindow: PluginWindowID? = nil,
+               completion: (@MainActor (Bool) -> Void)? = nil) {
+        guard Self.isSupported, surface != 0,
+              !VideoSurfaceRegistry.shared.endedSurfaces.contains(surface) else {
+            completion?(false)
+            return
+        }
+        // Already playing (or starting) this surface: nothing to do (e.g. the
+        // stage button pressed again while its video is in PiP).
+        if let session, session.surface == surface, phase.surface == surface {
+            if let origin { session.origin = origin }
+            if case .active = phase { completion?(true) } else { session.chainCompletion(completion) }
+            return
+        }
+        // Only one system PiP at a time. The old PiP window closes
+        // asynchronously; the new session waits for it before starting.
+        var previous: AVPictureInPictureController?
+        if let session {
+            self.session = nil
+            previous = session.tearDown()
+        }
+        let newSession = SystemPictureInPictureSession(surface: surface, title: title,
+                                                       origin: origin, stageWindow: stageWindow)
+        newSession.completion = completion
+        session = newSession
+        phase = .starting(surface)
+        newSession.begin(after: previous)
+    }
+
+    /// End PiP. With `restore`, the app is brought forward to the window the
+    /// video came from (the inline view picks the video up again).
+    func stop(restore: Bool = false) {
+        guard let session else { return }
+        if restore { session.restoreRequested = true }
+        session.stop()
+    }
+
+    // MARK: Session callbacks
+
+    /// The surface ended (plugin stopped it, plugin disabled, connection gone).
+    func surfaceEnded(_ surface: UInt64) {
+        guard let session, session.surface == surface else { return }
+        session.stop()
+    }
+
+    /// A store connected or disconnected (a reconnect in progress keeps
+    /// PiP; disconnected or failed ends it). The Rust host ends surfaces when a
+    /// plugin detaches, not when a connection goes away, so PiP of a surface
+    /// tied to that connection ends here (rather than showing a frozen frame
+    /// while the plugin keeps decoding for it).
+    func connectionChanged(store: MumbleStore) {
+        guard let session,
+              let conn = VideoSurfaceRegistry.shared.surfaces[session.surface]?.conn, conn >= 0,
+              store.client?.pluginConnectionId() == conn,
+              store.connectionStatus == .disconnected || store.connectionStatus == .failed else { return }
+        session.stop()
+    }
+
+    fileprivate func sessionDidStart(_ session: SystemPictureInPictureSession) {
+        guard session === self.session else { return }
+        phase = .active(session.surface)
+    }
+
+    fileprivate func sessionDidEnd(_ session: SystemPictureInPictureSession) {
+        guard session === self.session else { return }
+        self.session = nil
+        phase = .idle
+        if session.restoreRequested {
+            bringBack(session)
+        }
+    }
+
+    /// Bring the app forward with the window the video came from.
+    private func bringBack(_ session: SystemPictureInPictureSession) {
+        NSApp.activate()
+        var target = session.origin
+        if target?.isVisible != true && target?.isMiniaturized != true {
+            target = nil
+        }
+        // A stage window moved to window mode since: raise its window.
+        if target == nil, let stage = session.stageWindow,
+           PluginCenter.shared.windows[stage] != nil,
+           PluginCenter.shared.stageModes[stage] == .window {
+            target = NSApp.windows.first { $0.isVisible && $0.canBecomeMain && $0.title == PluginCenter.shared.windows[stage]?.title }
+        }
+        if target == nil {
+            target = NSApp.mainWindow ?? NSApp.windows.first { $0.canBecomeMain && ($0.isVisible || $0.isMiniaturized) }
+        }
+        guard let target else { return }
+        if target.isMiniaturized { target.deminiaturize(nil) }
+        target.makeKeyAndOrderFront(nil)
+    }
+}
+
+// MARK: - Session
+
+/// One PiP run: the helper panel, the source view, the controller and the
+/// AVKit delegate proxy.
+@MainActor
+final class SystemPictureInPictureSession {
+    let surface: UInt64
+    let title: String?
+    weak var origin: NSWindow?
+    let stageWindow: PluginWindowID?
+    var completion: (@MainActor (Bool) -> Void)?
+    var restoreRequested = false
+
+    /// Also report the start result to `next` (a second start request for
+    /// the same surface while this one is still starting).
+    func chainCompletion(_ next: (@MainActor (Bool) -> Void)?) {
+        guard let next else { return }
+        let first = completion
+        completion = { started in
+            first?(started)
+            next(started)
+        }
+    }
+
+    private var panel: NSPanel?
+    private var sourceView: VideoSurfaceNSView?
+    private var controller: AVPictureInPictureController?
+    private var proxy: SystemPictureInPictureDelegateProxy?
+    private var possibleObservation: NSKeyValueObservation?
+    private var timeoutTask: Task<Void, Never>?
+    /// The replaced session's controller while its PiP window closes.
+    private var previousController: AVPictureInPictureController?
+    private var previousObservation: NSKeyValueObservation?
+    private var previousWaitTask: Task<Void, Never>?
+    private var startRequested = false
+    private var started = false
+    private var ended = false
+
+    /// Helper panel size in points: the source layer needs a window on
+    /// screen, but nobody needs to see it.
+    private static let panelSize = CGSize(width: 16, height: 9)
+    /// Once `startPictureInPicture()` was called, how long to wait for AVKit's
+    /// didStart / failedToStart before giving up.
+    private static let startedTimeout: Duration = .seconds(10)
+    /// How long to wait for a replaced PiP window to close.
+    private static let previousTimeout: Duration = .seconds(2)
+
+    init(surface: UInt64, title: String?, origin: NSWindow?, stageWindow: PluginWindowID?) {
+        self.surface = surface
+        self.title = title
+        self.origin = origin
+        self.stageWindow = stageWindow
+    }
+
+    /// Set up and start. `previous` is the controller of the PiP this one
+    /// replaces, still closing: starting waits until it is inactive.
+    func begin(after previous: AVPictureInPictureController? = nil) {
+        let registry = VideoSurfaceRegistry.shared
+        // The source view attaches to the frame router on init, exactly like
+        // an inline surface view.
+        let view = VideoSurfaceNSView(surface: surface)
+        view.frame = NSRect(origin: .zero, size: Self.panelSize)
+        view.autoresizingMask = [.width, .height]
+        // No black square behind the (tiny) helper panel's layer.
+        view.layer?.backgroundColor = NSColor.clear.cgColor
+        // Visible right away (the plugin may pause hidden surfaces), at a
+        // sensible size until AVKit tells us the PiP window's render size.
+        let aspect = registry.displayAspect(for: surface) ?? 16.0 / 9.0
+        let width: Double = 640
+        view.visibilityOverride = VideoSurfaceVisibilityOverride(width: UInt32(width),
+                                                                 height: UInt32(max(1, (width / aspect).rounded())),
+                                                                 scale: 2)
+        sourceView = view
+        observeOrientation()
+
+        let panel = SystemPictureInPictureHelperPanel(contentRect: Self.helperFrame(),
+                                                      styleMask: [.borderless, .nonactivatingPanel],
+                                                      backing: .buffered,
+                                                      defer: false)
+        panel.title = title ?? "Picture in Picture"
+        panel.isReleasedWhenClosed = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        // Cmd-H must not order out the source layer's window.
+        panel.canHide = false
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        panel.isExcludedFromWindowsMenu = true
+        panel.animationBehavior = .none
+        let container = NSView(frame: NSRect(origin: .zero, size: Self.panelSize))
+        container.addSubview(view)
+        panel.contentView = container
+        panel.orderFrontRegardless()
+        self.panel = panel
+
+        let proxy = SystemPictureInPictureDelegateProxy(session: self)
+        self.proxy = proxy
+        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: view.sampleBufferDisplayLayer,
+                                                                playbackDelegate: proxy)
+        let controller = AVPictureInPictureController(contentSource: source)
+        controller.delegate = proxy
+        controller.requiresLinearPlayback = true
+        self.controller = controller
+
+        // Start once AVKit says it is possible (it needs the layer on screen
+        // and, usually, a first frame). The closure may run on any thread
+        // (@Sendable: no main-actor assumption); it hops to the main actor.
+        possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { @Sendable [weak self] _, _ in
+            guard let session = self else { return }
+            Task { @MainActor in session.possibleMayHaveChanged() }
+        }
+        if let previous, previous.isPictureInPictureActive {
+            waitForPrevious(previous)
+        }
+        armTimeout(Self.startTimeoutDuration)
+        // Synchronously when possible already, so the start stays inside the
+        // user's click.
+        possibleMayHaveChanged()
+    }
+
+    private static var startTimeoutDuration: Duration { SystemPictureInPicture.startTimeout }
+
+    /// Give up if neither started nor failed within `duration`.
+    private func armTimeout(_ duration: Duration) {
+        timeoutTask?.cancel()
+        timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self, !self.started, !self.ended else { return }
+            NSLog("Swimble: system Picture in Picture did not start in time")
+            self.finish(started: false)
+        }
+    }
+
+    /// Keep the replaced controller alive until its PiP window is gone (or a
+    /// short timeout), then start.
+    private func waitForPrevious(_ previous: AVPictureInPictureController) {
+        previousController = previous
+        previousObservation = previous.observe(\.isPictureInPictureActive, options: [.new]) { @Sendable [weak self] _, _ in
+            guard let session = self else { return }
+            Task { @MainActor in session.previousMayHaveStopped() }
+        }
+        previousWaitTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.previousTimeout)
+            guard !Task.isCancelled, let self else { return }
+            self.releasePrevious()
+            self.possibleMayHaveChanged()
+        }
+    }
+
+    private func previousMayHaveStopped() {
+        guard let previousController, !previousController.isPictureInPictureActive else { return }
+        releasePrevious()
+        // The start timeout counts from now: the wait was not AVKit's fault.
+        if !ended, !startRequested { armTimeout(Self.startTimeoutDuration) }
+        possibleMayHaveChanged()
+    }
+
+    private func releasePrevious() {
+        previousWaitTask?.cancel()
+        previousWaitTask = nil
+        previousObservation?.invalidate()
+        previousObservation = nil
+        previousController = nil
+    }
+
+    private func possibleMayHaveChanged() {
+        guard !ended, !startRequested, previousController == nil,
+              let controller, controller.isPictureInPicturePossible else { return }
+        startRequested = true
+        // From here didStart / failedToStart decide; only a much longer
+        // safety timeout remains (a start in flight is never cut short).
+        armTimeout(Self.startedTimeout)
+        controller.startPictureInPicture()
+    }
+
+    /// Keep the source layer's orientation in step with the stream (inline
+    /// views get it from SwiftUI updates; this view has none).
+    private func observeOrientation() {
+        guard !ended, let sourceView else { return }
+        let surface = self.surface
+        let orientation = withObservationTracking {
+            VideoSurfaceRegistry.shared.orientations[surface] ?? .identity
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.observeOrientation() }
+        }
+        sourceView.update(surface: surface, orientation: orientation, fill: false)
+    }
+
+    /// The bottom-left corner of the main screen.
+    private static func helperFrame() -> NSRect {
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        return NSRect(x: visible.minX, y: visible.minY, width: panelSize.width, height: panelSize.height)
+    }
+
+    /// End PiP (closing the PiP window), or give up while still starting.
+    func stop() {
+        guard !ended else { return }
+        if started, let controller, controller.isPictureInPictureActive {
+            // `didStop` follows and tears down.
+            controller.stopPictureInPicture()
+        } else {
+            finish(started: started)
+        }
+    }
+
+    // MARK: AVKit events (main thread)
+
+    func didStart() {
+        guard !ended else { return }
+        started = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        // The helper panel has done its job; keep it (and the layer) alive
+        // but invisible.
+        panel?.alphaValue = 0
+        SystemPictureInPicture.shared.sessionDidStart(self)
+        let callback = completion
+        completion = nil
+        callback?(true)
+    }
+
+    func failedToStart(_ message: String) {
+        NSLog("Swimble: system Picture in Picture failed to start: %@", message as NSString)
+        finish(started: false)
+    }
+
+    func didStop() {
+        finish(started: started)
+    }
+
+    func restoreUserInterface() {
+        restoreRequested = true
+    }
+
+    func renderSizeChanged(width: Int32, height: Int32) {
+        guard !ended, width > 0, height > 0 else { return }
+        // Pixels of the PiP window: reported as points at scale 1.
+        sourceView?.visibilityOverride = VideoSurfaceVisibilityOverride(width: UInt32(width), height: UInt32(height), scale: 1)
+    }
+
+    // MARK: Teardown
+
+    private func finish(started: Bool) {
+        guard !ended else { return }
+        // Take the callback before tearDown clears it.
+        let callback = started ? nil : completion
+        completion = nil
+        tearDown()
+        callback?(false)
+        SystemPictureInPicture.shared.sessionDidEnd(self)
+    }
+
+    /// Release everything (also used when another PiP replaces this one).
+    /// Returns the controller if its PiP window is still closing, so a
+    /// replacing session can wait for it.
+    @discardableResult
+    func tearDown() -> AVPictureInPictureController? {
+        guard !ended else { return nil }
+        ended = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        possibleObservation?.invalidate()
+        possibleObservation = nil
+        releasePrevious()
+        var stopping: AVPictureInPictureController?
+        if let controller {
+            controller.delegate = nil
+            if controller.isPictureInPictureActive {
+                controller.stopPictureInPicture()
+                stopping = controller
+            }
+        }
+        controller = nil
+        proxy?.session = nil
+        proxy = nil
+        // Detach first: clearing the override on an attached view would
+        // report the helper panel's own 16x9 size to the plugin.
+        sourceView?.detach()
+        sourceView?.removeFromSuperview()
+        sourceView = nil
+        panel?.contentView = nil
+        panel?.close()
+        panel = nil
+        completion = nil
+        return stopping
+    }
+}
+
+/// Borderless panels never become key or main; this one must not anyway.
+private final class SystemPictureInPictureHelperPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - AVKit delegates
+
+/// AVKit delegate and live-stream playback delegate. AVKit calls it on the
+/// main thread; everything is forwarded to the MainActor session.
+final class SystemPictureInPictureDelegateProxy: NSObject, AVPictureInPictureControllerDelegate,
+    AVPictureInPictureSampleBufferPlaybackDelegate, @unchecked Sendable {
+    /// Only touched on the main thread.
+    nonisolated(unsafe) weak var session: SystemPictureInPictureSession?
+
+    init(session: SystemPictureInPictureSession) {
+        self.session = session
+    }
+
+    private func onMain(_ body: @escaping @MainActor @Sendable (SystemPictureInPictureSession) -> Void) {
+        Task { @MainActor [weak self] in
+            guard let session = self?.session else { return }
+            body(session)
+        }
+    }
+
+    // MARK: AVPictureInPictureControllerDelegate
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onMain { $0.didStart() }
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    failedToStartPictureInPictureWithError error: any Error) {
+        let message = error.localizedDescription
+        onMain { $0.failedToStart(message) }
+    }
+
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onMain { $0.didStop() }
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        // The inline view takes the video back by itself once PiP ends;
+        // `didStop` follows and brings the window forward.
+        onMain { $0.restoreUserInterface() }
+        completionHandler(true)
+    }
+
+    // MARK: AVPictureInPictureSampleBufferPlaybackDelegate (live, never paused)
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        // A live stream cannot be paused.
+    }
+
+    func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    }
+
+    func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        false
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
+        let width = newRenderSize.width, height = newRenderSize.height
+        onMain { $0.renderSizeChanged(width: width, height: height) }
+    }
+
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+                                    skipByInterval skipInterval: CMTime,
+                                    completion completionHandler: @escaping () -> Void) {
+        // Linear live playback: nothing to skip.
+        completionHandler()
+    }
+
+    func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        false
+    }
+}
+
+// MARK: - Placeholder
+
+/// Shown in place of a surface that plays in system PiP, with a button to
+/// bring it back.
+struct PictureInPicturePlaceholder: View {
+    let surface: UInt64
+    var compact = false
+
+    var body: some View {
+        let pip = SystemPictureInPicture.shared
+        let starting = pip.phase == .starting(surface)
+        Color.black
+            .overlay {
+                VStack(spacing: compact ? 4 : 8) {
+                    Image(systemName: "pip")
+                        .font(.system(size: compact ? 16 : 24, weight: .regular))
+                    Text(starting ? "Starting Picture in Picture…" : "Playing in Picture in Picture")
+                        .font(compact ? .caption2 : .caption)
+                        .multilineTextAlignment(.center)
+                    if !starting {
+                        Button("Bring Back") {
+                            SystemPictureInPicture.shared.stop(restore: true)
+                        }
+                        .controlSize(compact ? .mini : .small)
+                        .buttonStyle(.glass)
+                    }
+                }
+                .foregroundStyle(.white.opacity(0.75))
+                .padding(8)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Playing in Picture in Picture")
+    }
+}
+
+// MARK: - Stage entry point
+
+@MainActor
+enum PluginStagePictureInPicture {
+    /// The stage "Picture in Picture" button: system PiP for the stage
+    /// window's primary video surface, else (no video, unsupported, failed)
+    /// the in-app PiP panel.
+    static func enter(_ id: PluginWindowID) {
+        let fallback = {
+            withAnimation(.snappy) { PluginCenter.shared.setStageMode(id, .pip) }
+        }
+        guard SystemPictureInPicture.isSupported, let video = primaryVideo(in: id), let surface = video.surfaceId else {
+            fallback()
+            return
+        }
+        let title = video.string("title")
+            ?? VideoSurfaceRegistry.shared.surfaces[surface]?.label
+            ?? PluginCenter.shared.windows[id]?.title
+        SystemPictureInPicture.shared.start(surface: surface, title: title, origin: NSApp.keyWindow, stageWindow: id) { started in
+            if !started { fallback() }
+        }
+    }
+
+    /// The stage window's primary live video node: the first player
+    /// (`controls: true`) in the tree, else the first plain `video` node.
+    static func primaryVideo(in id: PluginWindowID) -> SUINode? {
+        guard let root = PluginCenter.shared.entry(pluginKey: id.pluginKey, slot: id.slot)?.document?.root else { return nil }
+        let registry = VideoSurfaceRegistry.shared
+        var videos: [SUINode] = []
+        collectVideos(root, into: &videos)
+        let live = videos.filter { node in
+            guard let surface = node.surfaceId, surface != 0 else { return false }
+            return !registry.endedSurfaces.contains(surface)
+        }
+        return live.first(where: \.showsPlayerControls) ?? live.first
+    }
+
+    private static func collectVideos(_ node: SUINode, into result: inout [SUINode]) {
+        if node.kind == .video { result.append(node) }
+        for child in node.children { collectVideos(child, into: &result) }
+    }
+}

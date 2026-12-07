@@ -18,8 +18,20 @@ struct PluginStageDock: View {
     /// The user's docked height (0 = default, 45% of the column).
     @AppStorage("Swimble_PluginStageDockHeight") private var storedHeight: Double = 0
     @State private var dragStartHeight: CGFloat?
+    /// Empty space the docked video players report above and below their picture.
+    @State private var letterbox = StageLetterbox()
+    /// Height the panels are laid out at (what the letterbox was measured at).
+    @State private var renderedHeight: CGFloat = 0
 
-    private var maxHeight: CGFloat { max(Self.minHeight, columnHeight - Self.chatReserve) }
+    private var maxHeight: CGFloat {
+        var limit = columnHeight - Self.chatReserve
+        // No taller than needed for the video to fill the full width: beyond
+        // that the extra height would only add empty bars above and below.
+        if let excess = letterbox.excess, renderedHeight > 0 {
+            limit = min(limit, (renderedHeight - excess).rounded())
+        }
+        return max(Self.minHeight, limit)
+    }
 
     private var height: CGFloat {
         let preferred = storedHeight > 0 ? CGFloat(storedHeight) : columnHeight * 0.45
@@ -36,9 +48,16 @@ struct PluginStageDock: View {
                 ForEach(windows, id: \.self) { id in
                     if id != windows.first { Divider() }
                     PluginDockedStagePanel(windowID: id)
+                        .environment(\.stageLetterbox, StageLetterboxContext(reporter: letterbox, panel: id))
                 }
             }
             .frame(height: height)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                renderedHeight = newHeight
+            }
+            .onChange(of: windows) { letterbox.keep(panels: Set(windows)) }
             resizeHandle
         }
         .transition(.move(edge: .top).combined(with: .opacity))
@@ -73,6 +92,69 @@ struct PluginStageDock: View {
     }
 }
 
+// MARK: - Video letterbox (dock height limit)
+
+/// Per docked panel, the empty height each of its video players has above and
+/// below its picture (negative: bars at the sides, the picture could grow).
+@MainActor
+@Observable
+final class StageLetterbox {
+    private var byPanel: [PluginWindowID: [UInt64: CGFloat]] = [:]
+
+    func report(_ value: CGFloat, surface: UInt64, panel: PluginWindowID) {
+        let rounded = value.rounded()
+        if byPanel[panel]?[surface] != rounded { byPanel[panel, default: [:]][surface] = rounded }
+    }
+
+    func remove(surface: UInt64, panel: PluginWindowID) {
+        if byPanel[panel]?[surface] != nil { byPanel[panel]?[surface] = nil }
+    }
+
+    func keep(panels: Set<PluginWindowID>) {
+        for panel in byPanel.keys where !panels.contains(panel) { byPanel[panel] = nil }
+    }
+
+    /// How much shorter the dock could be with every panel's videos still
+    /// filling their width: per panel the bars of its (stacked) players add
+    /// up; across side-by-side panels the one needing the most height wins.
+    /// `nil` without any docked video player.
+    var excess: CGFloat? {
+        byPanel.values.filter { !$0.isEmpty }.map { $0.values.reduce(0, +) }.min()
+    }
+}
+
+struct StageLetterboxContext {
+    let reporter: StageLetterbox
+    let panel: PluginWindowID
+}
+
+extension EnvironmentValues {
+    /// Set by the docked stage on each panel: video players report their
+    /// letterbox so the resize handle stops where the video fills the width.
+    @Entry var stageLetterbox: StageLetterboxContext? = nil
+}
+
+/// Reports a docked video player's letterbox to the dock (see `StageLetterbox`).
+struct StageLetterboxReporting: ViewModifier {
+    let surface: UInt64?
+    let aspect: Double
+    @Environment(\.stageLetterbox) private var context
+
+    func body(content: Content) -> some View {
+        if let context, let surface {
+            content
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height - proxy.size.width / CGFloat(aspect)
+                } action: { excess in
+                    context.reporter.report(excess, surface: surface, panel: context.panel)
+                }
+                .onDisappear { context.reporter.remove(surface: surface, panel: context.panel) }
+        } else {
+            content
+        }
+    }
+}
+
 /// One docked stage window: header plus the plugin's `window:<id>` tree.
 private struct PluginDockedStagePanel: View {
     let windowID: PluginWindowID
@@ -93,7 +175,9 @@ private struct PluginDockedStagePanel: View {
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 6) {
                         PluginStageGlassButton(title: "Picture in Picture", systemImage: "pip.enter") {
-                            PluginCenter.shared.setStageMode(windowID, .pip)
+                            // System PiP for the stage's video; the in-app
+                            // PiP panel when there is none or it fails.
+                            PluginStagePictureInPicture.enter(windowID)
                         }
                         .glassEffectID("pip", in: glassNamespace)
                         PluginStageGlassButton(title: "Pop Out", systemImage: "macwindow") {
