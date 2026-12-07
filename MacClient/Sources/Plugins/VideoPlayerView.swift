@@ -348,7 +348,7 @@ private struct VideoPlayerFrame: ViewModifier {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.black)
         } else {
-            let aspect = node.aspectRatio ?? node.surfaceId.flatMap { VideoSurfaceRegistry.shared.surfaces[$0]?.aspect } ?? 16.0 / 9.0
+            let aspect = node.aspectRatio ?? node.surfaceId.flatMap { VideoSurfaceRegistry.shared.displayAspect(for: $0) } ?? 16.0 / 9.0
             if fitsContainer {
                 // Docked stage / PiP: letterbox inside the space given.
                 content

@@ -490,7 +490,7 @@ private struct SUIVideoView: View {
     var body: some View {
         if let surface = node.surfaceId {
             let fill = node.string("fit") == "fill"
-            let aspect = node.aspectRatio ?? VideoSurfaceRegistry.shared.surfaces[surface]?.aspect ?? 16.0 / 9.0
+            let aspect = node.aspectRatio ?? VideoSurfaceRegistry.shared.displayAspect(for: surface) ?? 16.0 / 9.0
             VideoSurfaceView(surfaceId: String(surface))
                 .contentFill(fill)
                 .aspectRatio(CGFloat(aspect), contentMode: fill ? .fill : .fit)

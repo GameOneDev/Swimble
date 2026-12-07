@@ -95,6 +95,15 @@ public final class VideoSurfaceRegistry {
     public private(set) var endedSurfaces: Set<UInt64> = []
     /// Current display orientation per surface (from the frames).
     public private(set) var orientations: [UInt64: VideoOrientation] = [:]
+    /// Displayed width / height of the latest frames per surface (measured,
+    /// after rotation). Wins over the aspect the plugin declared, which is
+    /// only a guess until the first frame (e.g. 16:9 for a 21:9 stream).
+    public private(set) var frameAspects: [UInt64: Double] = [:]
+
+    /// The aspect to lay a surface out with: measured, else declared.
+    public func displayAspect(for surface: UInt64) -> Double? {
+        frameAspects[surface] ?? surfaces[surface]?.aspect
+    }
 
     /// Per surface, the state every attached view reported.
     @ObservationIgnored private var viewStates: [UInt64: [ObjectIdentifier: ViewState]] = [:]
@@ -138,6 +147,7 @@ public final class VideoSurfaceRegistry {
     func surfaceEnded(pluginKey: String, surface: UInt64) {
         surfaces.removeValue(forKey: surface)
         orientations.removeValue(forKey: surface)
+        frameAspects.removeValue(forKey: surface)
         lastReports.removeValue(forKey: surface)
         endedSurfaces.insert(surface)
         VideoFrameRouter.shared.end(surface: surface)
@@ -148,6 +158,11 @@ public final class VideoSurfaceRegistry {
         for (id, info) in surfaces where info.pluginKey == pluginKey {
             surfaceEnded(pluginKey: pluginKey, surface: id)
         }
+    }
+
+    func setFrameAspect(_ aspect: Double, for surface: UInt64) {
+        guard !endedSurfaces.contains(surface), aspect.isFinite, aspect > 0, frameAspects[surface] != aspect else { return }
+        frameAspects[surface] = aspect
     }
 
     func setOrientation(_ orientation: VideoOrientation, for surface: UInt64) {
@@ -291,6 +306,7 @@ final class VideoSurfaceSink: @unchecked Sendable {
     private var drainScheduled = false
     private var renderers: [ObjectIdentifier: VideoRendererBox] = [:]
     private var orientation = VideoOrientation.identity
+    private var frameAspect: Double = 0
     private var closed = false
 
     // Present queue only.
@@ -321,10 +337,22 @@ final class VideoSurfaceSink: @unchecked Sendable {
         pending = pixelBuffer
         let orientationChanged = newOrientation != orientation
         orientation = newOrientation
+        let width = Double(CVPixelBufferGetWidth(pixelBuffer)), height = Double(CVPixelBufferGetHeight(pixelBuffer))
+        var aspect = width > 0 && height > 0 ? (newOrientation.swapsAxes ? height / width : width / height) : 0
+        let aspectChanged = aspect > 0 && abs(aspect - frameAspect) > 0.001
+        if aspectChanged { frameAspect = aspect } else { aspect = frameAspect }
         let schedule = !drainScheduled
         drainScheduled = true
         lock.unlock()
 
+        if aspectChanged {
+            let surface = self.surface
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    VideoSurfaceRegistry.shared.setFrameAspect(aspect, for: surface)
+                }
+            }
+        }
         if orientationChanged {
             let surface = self.surface
             DispatchQueue.main.async {
