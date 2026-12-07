@@ -252,6 +252,8 @@ final class FrameSizeNormalizer {
     private var size: (width: Int, height: Int)?
     private var pool: CVPixelBufferPool?
     private var session: VTPixelTransferSession?
+    /// Whether `session` currently letterboxes (else it stretches).
+    private var letterboxing = false
 
     static let minimumLongSide = 1280
 
@@ -265,9 +267,33 @@ final class FrameSizeNormalizer {
         if width == size.width && height == size.height { return sample }
         var output: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &output) == kCVReturnSuccess,
-              let output,
-              VTPixelTransferSessionTransferImage(session, from: source, to: output) == noErr else { return nil }
+              let output else { return nil }
+        // A shape that barely differs (a sender rounding its size) is
+        // stretched: the distortion is invisible and there are no bars.
+        // Otherwise letterbox, painting the buffer black first: VideoToolbox
+        // leaves the bars as they were, and a fresh (zeroed) NV12 buffer is
+        // bright green there.
+        let shape = (Double(width) / Double(height)) / (Double(size.width) / Double(size.height))
+        let letterbox = abs(shape - 1) > 0.02
+        if letterbox != letterboxing {
+            VTSessionSetProperty(session, key: kVTPixelTransferPropertyKey_ScalingMode,
+                                 value: letterbox ? kVTScalingMode_Letterbox : kVTScalingMode_Normal)
+            letterboxing = letterbox
+        }
+        if letterbox { Self.fillBlack(output) }
+        guard VTPixelTransferSessionTransferImage(session, from: source, to: output) == noErr else { return nil }
         return VideoSampleFactory.makeSampleBuffer(output)
+    }
+
+    /// Paint a video-range NV12 buffer black (Y 16, CbCr 128).
+    private static func fillBlack(_ buffer: CVPixelBuffer) {
+        guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        for plane in 0..<min(CVPixelBufferGetPlaneCount(buffer), 2) {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { continue }
+            let bytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) * CVPixelBufferGetHeightOfPlane(buffer, plane)
+            memset(base, plane == 0 ? 16 : 128, bytes)
+        }
     }
 
     private func setUp(width: Int, height: Int) {
@@ -285,7 +311,8 @@ final class FrameSizeNormalizer {
         guard VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &newSession) == noErr,
               let newSession,
               let newPool = VideoSampleFactory.makeNV12Pool(width: w, height: h) else { return }
-        VTSessionSetProperty(newSession, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Letterbox)
+        VTSessionSetProperty(newSession, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Normal)
+        letterboxing = false
         session = newSession
         pool = newPool
         size = (w, h)
