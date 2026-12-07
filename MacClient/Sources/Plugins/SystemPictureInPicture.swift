@@ -215,8 +215,6 @@ final class SystemPictureInPictureSession {
     private var pipFrameObserver: NSObjectProtocol?
     /// While PiP runs: keeps the source layer's geometry ours (see `enforceGeometry`).
     private var geometryTask: Task<Void, Never>?
-    private var lastPiPTree = ""
-    private var pipTreeLogs = 0
     /// Once `startPictureInPicture()` was called, how long to wait for AVKit's
     /// didStart / failedToStart before giving up.
     private static let startedTimeout: Duration = .seconds(10)
@@ -413,27 +411,6 @@ final class SystemPictureInPictureSession {
         for sub in view.subviews { hideEmptyOverlay(in: sub) }
     }
 
-    /// Views of the PiP window with their layers (diagnostics).
-    private static func describeTree(_ view: NSView, depth: Int = 0) -> String {
-        let pad = String(repeating: "  ", count: depth)
-        var line = pad + "\(type(of: view)) frame=\(view.frame) hidden=\(view.isHidden)\n"
-        if let layer = view.layer { line += describeLayer(layer, depth: depth + 1, maxDepth: depth + 4) }
-        for sub in view.subviews { line += describeTree(sub, depth: depth + 1) }
-        return line
-    }
-
-    private static func describeLayer(_ layer: CALayer, depth: Int, maxDepth: Int) -> String {
-        let pad = String(repeating: "  ", count: depth)
-        var line = pad + "· \(type(of: layer)) bounds=\(layer.bounds) position=\(layer.position)"
-            + " anchor=\(layer.anchorPoint)"
-            + (CATransform3DIsIdentity(layer.transform) ? "" : " transform=\(layer.transform)")
-            + (layer.isHidden ? " hidden" : "") + "\n"
-        if depth < maxDepth {
-            for sub in layer.sublayers ?? [] { line += describeLayer(sub, depth: depth + 1, maxDepth: maxDepth) }
-        }
-        return line
-    }
-
     /// Centre AVKit's content layer (the copy of the source picture) in its
     /// CALayerHost. When the stream's resolution changes AVKit moves it (logs
     /// showed its position going from the window's centre to elsewhere),
@@ -445,8 +422,6 @@ final class SystemPictureInPictureSession {
                 let centre = CGPoint(x: layer.bounds.midX, y: layer.bounds.midY)
                 let anchored = sub.anchorPoint == CGPoint(x: 0.5, y: 0.5)
                 if !anchored || abs(sub.position.x - centre.x) > 0.5 || abs(sub.position.y - centre.y) > 0.5 {
-                    NSLog("Swimble PiP: PiP content layer at %@ (bounds %@), centring in %@",
-                          NSStringFromPoint(sub.position), NSStringFromRect(sub.bounds), NSStringFromRect(layer.bounds))
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     if !anchored { sub.anchorPoint = CGPoint(x: 0.5, y: 0.5) }
@@ -487,11 +462,8 @@ final class SystemPictureInPictureSession {
         Self.copyViews(in: content, into: &copies)
         for view in copies {
             guard let parent = view.superview, view.frame != parent.bounds else { continue }
-            NSLog("Swimble PiP: PiP video view moved to %@, restoring %@",
-                  NSStringFromRect(view.frame), NSStringFromRect(parent.bounds))
             view.frame = parent.bounds
         }
-        // The logs show the CALayerHost under the content view's own layer.
         if let root = content.layer { _ = Self.centreContentLayers(in: root) }
         // When the stream's resolution changes, AVKit resizes the video
         // container inside the PiP window to the video's own size, centred on
@@ -509,17 +481,6 @@ final class SystemPictureInPictureSession {
                 layer.position = center
                 CATransaction.commit()
             }
-        }
-        // Log the PiP window's layout whenever it changes (at most 20 times),
-        // to diagnose what macOS rearranges.
-        let tree = Self.describeTree(content)
-        if tree != lastPiPTree, pipTreeLogs < 20 {
-            lastPiPTree = tree
-            pipTreeLogs += 1
-            let hasFrame = sourceView?.sampleBufferDisplayLayer.sampleBufferRenderer.displayedPixelBuffer() != nil
-            let source = sourceView.map { "source view \(NSStringFromRect($0.frame)) in panel \(NSStringFromRect(panel?.frame ?? .zero))" } ?? "no source view"
-            NSLog("Swimble PiP: layout #%d, source shows a frame: %@, %@; PiP window:\n%@",
-                  pipTreeLogs, hasFrame ? "yes" : "no", source as NSString, tree as NSString)
         }
         let size = content.bounds.size
         if size.width > 1, size.height > 1, let panel, panel.frame.size != size {

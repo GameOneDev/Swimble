@@ -194,9 +194,6 @@ final class VideoSurfaceNSView: NSView {
         let anchorOK = displayLayer.anchorPoint == CGPoint(x: 0.5, y: 0.5)
         guard displayLayer.bounds != expectedBounds || displayLayer.position != expectedPosition || !anchorOK
                 || displayLayer.superlayer !== hostLayer else { return false }
-        NSLog("Swimble PiP: source layer geometry changed (bounds %@ position %@ anchor %@), restoring",
-              NSStringFromRect(displayLayer.bounds), NSStringFromPoint(displayLayer.position),
-              NSStringFromPoint(displayLayer.anchorPoint))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if displayLayer.superlayer !== hostLayer { hostLayer.addSublayer(displayLayer) }
