@@ -307,6 +307,12 @@ pub trait MumbleEventHandler: Send + Sync {
     /// The description of `channel_id` arrived or was dropped; read it with
     /// `MumbleClient::channel_description`.
     fn on_channel_description_changed(&self, channel_id: u32);
+    /// The local capture gate opened (`true`) or closed (`false`): the
+    /// microphone started or stopped transmitting (or, with no connection,
+    /// would have). Called on the audio worker thread on every edge only,
+    /// including a final `false` when audio deactivates mid-transmission;
+    /// independent of the connection, so local loopback previews see it too.
+    fn on_local_transmission_changed(&self, transmitting: bool);
 }
 
 /// Forwards events only while `generation` still equals the generation this
@@ -410,6 +416,11 @@ impl MumbleEventHandler for GatedHandler {
             self.inner.on_channel_description_changed(channel_id)
         }
     }
+    fn on_local_transmission_changed(&self, transmitting: bool) {
+        if self.live() {
+            self.inner.on_local_transmission_changed(transmitting)
+        }
+    }
 }
 
 #[derive(uniffi::Record, Clone, Debug, Default)]
@@ -457,6 +468,7 @@ mod gate_tests {
         fn on_user_texture_changed(&self, _: u32) {}
         fn on_user_comment_changed(&self, _: u32) {}
         fn on_channel_description_changed(&self, _: u32) {}
+        fn on_local_transmission_changed(&self, _: bool) {}
     }
 
     #[test]

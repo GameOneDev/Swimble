@@ -186,9 +186,58 @@ public final class MacAudioEngine: @unchecked Sendable {
 
     public var isRunning: Bool = false
     var playbackChannelCount: AVAudioChannelCount { engine.mainMixerNode.outputFormat(forBus: 0).channelCount }
+    /// Live mic level, sampled at 15 Hz only while some view meters it
+    /// (`beginLevelMetering()`); written only when it moves to another
+    /// 0.5 dB step, so idle observers are not invalidated by noise.
     public var inputLevelDb: Float = -100.0
+    /// Pushed by Rust on every capture-gate edge (`onLocalTransmissionChanged`).
     public var isTransmitting: Bool = false
     public var onTransmissionChanged: (@Sendable (Bool) -> Void)?
+    @ObservationIgnored private var transmissionEdges: TransmissionEdgeGate?
+    @ObservationIgnored private var levelMeteringDemand = 0
+    @ObservationIgnored private var levelStep: Float = .nan
+
+    public func bindTransmissionEdges(_ edges: TransmissionEdgeGate) {
+        transmissionEdges = edges
+        edges.setHandler { [weak self] transmitting in self?.applyLocalTransmission(transmitting) }
+    }
+
+    /// Edges posted before the last `stopGraph` never get here (gate generation);
+    /// a late `true` from blocks the worker drained during a stop is ignored
+    /// while stopped, and the worker's closing `false` always follows it.
+    private func applyLocalTransmission(_ transmitting: Bool) {
+        guard isRunning || !transmitting, isTransmitting != transmitting else { return }
+        isTransmitting = transmitting
+        onTransmissionChanged?(transmitting)
+    }
+
+    /// Views showing `inputLevelDb` (or the spectrum) hold a metering demand
+    /// while visible; the meter timer runs only while demanded and running.
+    public func beginLevelMetering() { levelMeteringDemand += 1; updateMeterTimer() }
+    public func endLevelMetering() { levelMeteringDemand = max(0, levelMeteringDemand - 1); updateMeterTimer() }
+
+    private func updateMeterTimer() {
+        let wanted = isRunning && levelMeteringDemand > 0
+        guard wanted != (meterTimer != nil) else { return }
+        guard wanted else { meterTimer?.invalidate(); meterTimer = nil; return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.meterTick() }
+        }
+        timer.tolerance = 0.01
+        meterTimer = timer
+        meterTick()
+    }
+
+    private func meterTick() {
+        let metrics = client.audioMetrics()
+        let step = (metrics.micDb * 2).rounded() / 2
+        if step != levelStep {
+            levelStep = step
+            inputLevelDb = metrics.micDb
+        }
+        spectrum.processMic(samples: metrics.micSamples, db: metrics.micDb)
+        spectrum.processSpeaker(samples: metrics.speakerSamples)
+    }
 
     // Configuration
     private let transmitState: AudioTransmitState
@@ -703,23 +752,14 @@ public final class MacAudioEngine: @unchecked Sendable {
         }
         self.isRunning = true
         swimble_audio_active(endpoint.handle, true)
-        meterTimer?.invalidate()
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let metrics = self.client.audioMetrics()
-                self.inputLevelDb = metrics.micDb
-                let transmitting = metrics.transmitting
-                if self.isTransmitting != transmitting { self.isTransmitting = transmitting; self.onTransmissionChanged?(transmitting) }
-                self.spectrum.processMic(samples: metrics.micSamples, db: metrics.micDb)
-                self.spectrum.processSpeaker(samples: metrics.speakerSamples)
-            }
-        }
+        updateMeterTimer()
     }
 
     public func stop() { shouldRun = false; statusNote = nil; stopGraph() }
     private func stopGraph() {
         meterTimer?.invalidate(); meterTimer = nil
+        // Before deactivating Rust: edges posted until now belong to this run.
+        transmissionEdges?.invalidate()
         watchdogGeneration += 1
         captureUnit.stop()
         stopDeviceListener()
@@ -751,6 +791,7 @@ public final class MacAudioEngine: @unchecked Sendable {
             self.onTransmissionChanged?(false)
         }
         self.inputLevelDb = -100.0
+        self.levelStep = .nan
     }
 
     public func setTemporaryMute(_ muted: Bool) { transmitState.setTemporaryMute(muted) }

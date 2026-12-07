@@ -137,6 +137,7 @@ impl MumbleEventHandler for TestHandler {
             .descriptions_changed
             .push(channel_id);
     }
+    fn on_local_transmission_changed(&self, _: bool) {}
 }
 
 #[tokio::test]

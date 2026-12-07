@@ -362,6 +362,20 @@ typedef void (*UniffiCallbackInterfaceMumbleEventHandlerMethod16)(uint64_t, uint
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MUMBLE_EVENT_HANDLER_METHOD17
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MUMBLE_EVENT_HANDLER_METHOD17
+typedef void (*UniffiCallbackInterfaceMumbleEventHandlerMethod17)(uint64_t, int8_t, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOCAL_COMMAND_LISTENER_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOCAL_COMMAND_LISTENER_METHOD0
+typedef void (*UniffiCallbackInterfaceLocalCommandListenerMethod0)(uint64_t, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_PLUGIN_UI_DELEGATE_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_PLUGIN_UI_DELEGATE_METHOD0
 typedef void (*UniffiCallbackInterfacePluginUiDelegateMethod0)(uint64_t, void* _Nonnull,
@@ -566,7 +580,17 @@ typedef struct UniffiVTableCallbackInterfaceMumbleEventHandler {
     UniffiCallbackInterfaceMumbleEventHandlerMethod14 _Nonnull onUserTextureChanged;
     UniffiCallbackInterfaceMumbleEventHandlerMethod15 _Nonnull onUserCommentChanged;
     UniffiCallbackInterfaceMumbleEventHandlerMethod16 _Nonnull onChannelDescriptionChanged;
+    UniffiCallbackInterfaceMumbleEventHandlerMethod17 _Nonnull onLocalTransmissionChanged;
 } UniffiVTableCallbackInterfaceMumbleEventHandler;
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LOCAL_COMMAND_LISTENER
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LOCAL_COMMAND_LISTENER
+typedef struct UniffiVTableCallbackInterfaceLocalCommandListener {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceLocalCommandListenerMethod0 _Nonnull onLocalCommandsAvailable;
+} UniffiVTableCallbackInterfaceLocalCommandListener;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_PLUGIN_UI_DELEGATE
@@ -1369,6 +1393,11 @@ void uniffi_mumble_core_fn_method_pluginuidelegate_request_permissions(uint64_t 
 void uniffi_mumble_core_fn_init_callback_vtable_mumbleeventhandler(const UniffiVTableCallbackInterfaceMumbleEventHandler* _Nonnull vtable
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_INIT_CALLBACK_VTABLE_LOCALCOMMANDLISTENER
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_INIT_CALLBACK_VTABLE_LOCALCOMMANDLISTENER
+void uniffi_mumble_core_fn_init_callback_vtable_localcommandlistener(const UniffiVTableCallbackInterfaceLocalCommandListener* _Nonnull vtable
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_FUNC_EXPORT_IDENTITY_TO_PKCS12
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_FUNC_EXPORT_IDENTITY_TO_PKCS12
 RustBuffer uniffi_mumble_core_fn_func_export_identity_to_pkcs12(RustBuffer cert_pem, RustBuffer key_pem, RustBuffer password, RustCallStatus *_Nonnull out_status
@@ -1397,6 +1426,11 @@ uint64_t uniffi_mumble_core_fn_func_resolve_mumble_srv(RustBuffer host, uint16_t
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_FUNC_PING_MUMBLE_SERVER
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_FUNC_PING_MUMBLE_SERVER
 uint64_t uniffi_mumble_core_fn_func_ping_mumble_server(RustBuffer host, uint16_t port, uint64_t timeout_ms
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_FUNC_SET_LOCAL_COMMAND_LISTENER
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_FUNC_SET_LOCAL_COMMAND_LISTENER
+void uniffi_mumble_core_fn_func_set_local_command_listener(uint64_t listener, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_FUNC_START_LOCAL_CONTROL
@@ -1704,6 +1738,12 @@ uint16_t uniffi_mumble_core_checksum_func_resolve_mumble_srv(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_FUNC_PING_MUMBLE_SERVER
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_FUNC_PING_MUMBLE_SERVER
 uint16_t uniffi_mumble_core_checksum_func_ping_mumble_server(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_FUNC_SET_LOCAL_COMMAND_LISTENER
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_FUNC_SET_LOCAL_COMMAND_LISTENER
+uint16_t uniffi_mumble_core_checksum_func_set_local_command_listener(void
 
 );
 #endif
@@ -2688,6 +2728,18 @@ uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_user_comment_c
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_CHANNEL_DESCRIPTION_CHANGED
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_CHANNEL_DESCRIPTION_CHANGED
 uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_channel_description_changed(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_LOCAL_TRANSMISSION_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_LOCAL_TRANSMISSION_CHANGED
+uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_local_transmission_changed(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_LOCALCOMMANDLISTENER_ON_LOCAL_COMMANDS_AVAILABLE
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_LOCALCOMMANDLISTENER_ON_LOCAL_COMMANDS_AVAILABLE
+uint16_t uniffi_mumble_core_checksum_method_localcommandlistener_on_local_commands_available(void
 
 );
 #endif

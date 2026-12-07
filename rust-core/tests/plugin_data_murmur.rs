@@ -51,6 +51,7 @@ impl MumbleEventHandler for Handler {
     fn on_user_texture_changed(&self, _: u32) {}
     fn on_user_comment_changed(&self, _: u32) {}
     fn on_channel_description_changed(&self, _: u32) {}
+    fn on_local_transmission_changed(&self, _: bool) {}
 }
 
 async fn murmur_reachable() -> bool {
@@ -160,6 +161,7 @@ async fn connect(name: &str, fingerprint: &str) -> (Arc<MumbleClient>, Arc<Handl
         fn on_user_texture_changed(&self, _: u32) {}
         fn on_user_comment_changed(&self, _: u32) {}
         fn on_channel_description_changed(&self, _: u32) {}
+        fn on_local_transmission_changed(&self, _: bool) {}
     }
     let handler = Arc::new(Handler::default());
     let client = MumbleClient::new(Box::new(Fwd(Arc::clone(&handler))));

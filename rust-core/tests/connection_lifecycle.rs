@@ -80,6 +80,7 @@ impl MumbleEventHandler for Recorder {
     fn on_user_texture_changed(&self, _: u32) {}
     fn on_user_comment_changed(&self, _: u32) {}
     fn on_channel_description_changed(&self, _: u32) {}
+    fn on_local_transmission_changed(&self, _: bool) {}
 }
 
 async fn eventually(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
@@ -106,6 +107,9 @@ enum Behavior {
         spam: Option<&'static str>,
         recording_allowed: Option<bool>,
         crypt: bool,
+        /// Send the full CryptSetup once more after this delay (what Murmur
+        /// answers to a resync request).
+        crypt_again: Option<Duration>,
     },
     /// Completes login and then never reads another byte.
     StallAfterSync,
@@ -115,6 +119,8 @@ struct Mock {
     port: u16,
     fingerprint: String,
     udp_received: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Source address of each datagram in `udp_received`.
+    udp_from: Arc<Mutex<Vec<std::net::SocketAddr>>>,
 }
 
 fn pkt<M: Message>(t: u16, m: &M) -> (u16, Vec<u8>) {
@@ -137,6 +143,7 @@ async fn start_mock(behavior: Behavior) -> Mock {
     // UDP on the same port, IPv4 only: a lookup that picks ::1 would miss it.
     let udp = Arc::new(UdpSocket::bind(("127.0.0.1", port)).await.unwrap());
     let udp_received = Arc::new(Mutex::new(Vec::new()));
+    let udp_from = Arc::new(Mutex::new(Vec::new()));
     let key16 = [0x42u8; 16];
     let client_nonce = [0x11u8; 16];
     let server_nonce = [0x22u8; 16];
@@ -144,6 +151,7 @@ async fn start_mock(behavior: Behavior) -> Mock {
     {
         let udp = Arc::clone(&udp);
         let sink = Arc::clone(&udp_received);
+        let from_sink = Arc::clone(&udp_from);
         let crypt_enabled = matches!(behavior, Behavior::Sync { crypt: true, .. });
         tokio::spawn(async move {
             // Server side of the OCB2 pair: encrypt with server nonce, decrypt with client nonce.
@@ -153,7 +161,12 @@ async fn start_mock(behavior: Behavior) -> Mock {
                 let Ok((n, from)) = udp.recv_from(&mut buf).await else {
                     break;
                 };
-                sink.lock().unwrap().push(buf[..n].to_vec());
+                {
+                    // Both under one lock order: received, then from.
+                    let mut s = sink.lock().unwrap();
+                    from_sink.lock().unwrap().push(from);
+                    s.push(buf[..n].to_vec());
+                }
                 if !crypt_enabled {
                     continue;
                 }
@@ -214,6 +227,7 @@ async fn start_mock(behavior: Behavior) -> Mock {
                         spam,
                         recording_allowed,
                         crypt,
+                        crypt_again,
                     } => {
                         let mut first: Vec<(u16, Vec<u8>)> = vec![pkt(
                             TYPE_CHANNEL_STATE,
@@ -255,6 +269,20 @@ async fn start_mock(behavior: Behavior) -> Mock {
                                 return;
                             }
                         }
+                        if let Some(d) = crypt_again {
+                            tokio::time::sleep(d).await;
+                            let (t, p) = pkt(
+                                TYPE_CRYPT_SETUP,
+                                &proto::CryptSetup {
+                                    key: Some(key16.to_vec()),
+                                    client_nonce: Some(client_nonce.to_vec()),
+                                    server_nonce: Some(server_nonce.to_vec()),
+                                },
+                            );
+                            if write_raw_packet(&mut wr, t, &p).await.is_err() {
+                                return;
+                            }
+                        }
                         let mut tick = tokio::time::interval(Duration::from_millis(20));
                         loop {
                             tokio::select! {
@@ -292,6 +320,7 @@ async fn start_mock(behavior: Behavior) -> Mock {
         port,
         fingerprint,
         udp_received,
+        udp_from,
     }
 }
 
@@ -317,6 +346,7 @@ const SYNC: Behavior = Behavior::Sync {
     spam: None,
     recording_allowed: None,
     crypt: false,
+    crypt_again: None,
 };
 
 // ------------------------------------------------------------------- tests
@@ -392,6 +422,7 @@ async fn switching_servers_silences_the_old_session() {
         spam: Some("A-late"),
         recording_allowed: None,
         crypt: false,
+        crypt_again: None,
     })
     .await;
     let b = start_mock(Behavior::Sync {
@@ -399,6 +430,7 @@ async fn switching_servers_silences_the_old_session() {
         spam: None,
         recording_allowed: None,
         crypt: false,
+        crypt_again: None,
     })
     .await;
     let (c, rec) = client();
@@ -442,6 +474,7 @@ async fn rapid_reconnect_settles_on_the_last_request() {
         spam: None,
         recording_allowed: None,
         crypt: false,
+        crypt_again: None,
     })
     .await;
     let (c, rec) = client();
@@ -505,6 +538,7 @@ async fn udp_uses_the_established_tcp_peer() {
         spam: None,
         recording_allowed: None,
         crypt: true,
+        crypt_again: None,
     })
     .await;
     let (c, _rec) = client();
@@ -515,6 +549,55 @@ async fn udp_uses_the_established_tcp_peer() {
     .await;
 }
 
+/// A second full CryptSetup opens a new UDP socket; the tasks of the old one
+/// must stop instead of pinging (and receiving) alongside the new pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_crypt_setup_replaces_the_udp_tasks() {
+    let m = start_mock(Behavior::Sync {
+        root_name: "Root",
+        spam: None,
+        recording_allowed: None,
+        crypt: true,
+        crypt_again: Some(Duration::from_millis(500)),
+    })
+    .await;
+    let (c, _rec) = client();
+    connect(&c, "127.0.0.1", &m);
+    let ports = || {
+        let mut v: Vec<u16> = Vec::new();
+        for a in m.udp_from.lock().unwrap().iter() {
+            if !v.contains(&a.port()) {
+                v.push(a.port());
+            }
+        }
+        v
+    };
+    eventually("pings from the re-keyed socket", 8, || ports().len() >= 2).await;
+    let new_port = ports()[1];
+    // Each socket pings at once and then every 5 s: wait for the new
+    // socket's second ping, by which time the old one would have pinged too.
+    eventually("second ping from the new socket", 10, || {
+        m.udp_from
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.port() == new_port)
+            .count()
+            >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let from = m.udp_from.lock().unwrap().clone();
+    let first_new = from.iter().position(|a| a.port() == new_port).unwrap();
+    let stale: Vec<_> = from[first_new..]
+        .iter()
+        .filter(|a| a.port() != new_port)
+        .collect();
+    assert!(stale.is_empty(), "old UDP socket still sending: {from:?}");
+    assert_eq!(ports().len(), 2, "{from:?}");
+    c.disconnect();
+}
+
 /// NET-04: a UDP reply must not reset the TCP latency, and vice versa.
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_ping_reply_keeps_the_tcp_measurement() {
@@ -523,6 +606,7 @@ async fn udp_ping_reply_keeps_the_tcp_measurement() {
         spam: None,
         recording_allowed: None,
         crypt: true,
+        crypt_again: None,
     })
     .await;
     let (c, rec) = client();
@@ -609,6 +693,7 @@ async fn recording_follows_server_policy() {
         spam: None,
         recording_allowed: Some(false),
         crypt: false,
+        crypt_again: None,
     })
     .await;
     let (c, _rec) = client();
@@ -622,6 +707,7 @@ async fn recording_follows_server_policy() {
         spam: None,
         recording_allowed: Some(true),
         crypt: false,
+        crypt_again: None,
     })
     .await;
     connect(&c, "127.0.0.1", &allowed);

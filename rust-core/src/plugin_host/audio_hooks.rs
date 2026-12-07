@@ -337,6 +337,7 @@ pub fn quiesce(plugin: PluginId) -> bool {
             .cloned()
             .collect();
         targets().store(Arc::new(rest));
+        crate::audio_io::wake_all_workers();
     }
     features_cache().lock().remove(&plugin);
     // Drain even when the plugin was not listed: a target dropped by an
@@ -420,6 +421,9 @@ pub fn refresh() {
         }
     }
     targets().store(Arc::new(next));
+    // Idle audio workers render again for new output hooks (and capture
+    // closed-gate audio for new input hooks).
+    crate::audio_io::wake_all_workers();
 }
 
 fn features_cache() -> &'static Mutex<HashMap<PluginId, u32>> {
@@ -430,6 +434,7 @@ fn features_cache() -> &'static Mutex<HashMap<PluginId, u32>> {
 #[cfg(test)]
 pub(crate) fn install_for_test(list: Vec<HookTarget>) {
     targets().store(Arc::new(list));
+    crate::audio_io::wake_all_workers();
 }
 
 #[cfg(test)]

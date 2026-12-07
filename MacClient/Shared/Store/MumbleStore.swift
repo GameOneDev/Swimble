@@ -30,6 +30,7 @@ private final class StoreEventHandler: MumbleEventHandler, @unchecked Sendable {
     func onUserTextureChanged(sessionId: UInt32) { store?.onUserTextureChanged(sessionId: sessionId) }
     func onUserCommentChanged(sessionId: UInt32) { store?.onUserCommentChanged(sessionId: sessionId) }
     func onChannelDescriptionChanged(channelId: UInt32) { store?.onChannelDescriptionChanged(channelId: channelId) }
+    func onLocalTransmissionChanged(transmitting: Bool) { store?.onLocalTransmissionChanged(transmitting: transmitting) }
 }
 
 /// Identifies the current connection attempt/session. Callbacks capture the value
@@ -85,7 +86,9 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     public let recorder = AudioRecorder()
 
     // Connection & Networking State
-    public var connectionStatus: ConnectionStatus = .disconnected
+    public var connectionStatus: ConnectionStatus = .disconnected {
+        didSet { if connectionStatus != oldValue { updateStatusTimers() } }
+    }
     public var tcpPingMs: Float = 0.0
     public var udpPingMs: Float = 0.0
     public var usingUdpTunnel: Bool = false
@@ -266,6 +269,8 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     public var serverPingFailed: [String: Bool] = [:]
     public var isPingingServers: Bool = false
     private var backgroundPingTimer: Timer? = nil
+    /// Set by `shutdown()`: no status timer is armed again afterwards.
+    private var isShutDown = false
 
     // Server Connection Information
     public var connectionInfo: ServerConnectionInfo? = nil
@@ -284,6 +289,10 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     // Ignored Users for Chat
     public var ignoredTextMessageUsers: Set<UInt32> = []
     nonisolated let connectionEpoch = ConnectionEpoch()
+    /// Rust's local capture-gate edges, forwarded to the audio engine (which
+    /// owns `isTransmitting`); not tied to a connection epoch, since local
+    /// previews transmit while disconnected.
+    nonisolated let transmissionEdges = TransmissionEdgeGate()
     public var lastConnectionError: String? = nil
     private var lastCommandFailureLog = Date.distantPast
 
@@ -397,6 +406,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         audioEngine.onStatusMessage = { [weak self] message in
             self?.logSystemMessage(message, icon: "exclamationmark.triangle.fill")
         }
+        audioEngine.bindTransmissionEdges(transmissionEdges)
         audioEngine.onTransmissionChanged = { [weak self] transmitting in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
@@ -530,6 +540,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     }
 
     public func shutdown() {
+        isShutDown = true
         backgroundPingTimer?.invalidate(); backgroundPingTimer = nil
         idleTimer?.invalidate(); idleTimer = nil
         disconnect()
@@ -1141,14 +1152,28 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         }
     }
 
+    /// Re-pings the bookmarks every 25 s. The pings are only used while disconnected, so
+    /// the timer only exists then (armed and disarmed from `connectionStatus` changes).
     private func startBackgroundPingTimer() {
-        self.backgroundPingTimer?.invalidate()
-        self.backgroundPingTimer = Timer.scheduledTimer(withTimeInterval: 25.0, repeats: true) { [weak self] _ in
+        guard connectionStatus == .disconnected, !isShutDown else {
+            backgroundPingTimer?.invalidate(); backgroundPingTimer = nil
+            return
+        }
+        guard backgroundPingTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 25.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self, self.connectionStatus == .disconnected, !self.bookmarks.isEmpty else { return }
                 self.pingAllBookmarks()
             }
         }
+        timer.tolerance = 2.5
+        backgroundPingTimer = timer
+    }
+
+    /// Timers that only run in some connection states.
+    private func updateStatusTimers() {
+        startBackgroundPingTimer()
+        rearmIdleTimer()
     }
 
     // MARK: - Server Access Tokens Management
@@ -1375,16 +1400,36 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
                 setSelfDeaf(preIdleDeafened)
             }
             idleActionTriggered = false
+            rearmIdleTimer()
         }
     }
 
     public func startIdleMonitor() {
-        idleTimer?.invalidate()
-        idleTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkIdleTimeout()
+        rearmIdleTimer()
+    }
+
+    /// One-shot timer at the idle deadline (`lastActivityDate` + timeout), armed only while
+    /// connected with a timeout set and the idle action not yet taken. Activity just moves the
+    /// deadline: a timer that fires before the new deadline re-arms itself. Re-armed on
+    /// connection status changes, when the idle action is undone, and when settings are applied.
+    public func rearmIdleTimer() {
+        idleTimer?.invalidate(); idleTimer = nil
+        guard !isShutDown, connectionStatus == .connected, !idleActionTriggered else { return }
+        let timeoutMinutes = Self.platform.settings.idleActionTimeoutMinutes
+        guard timeoutMinutes > 0 else { return }
+        let deadline = lastActivityDate.addingTimeInterval(Double(timeoutMinutes * 60))
+        let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.idleTimer = nil
+                self.checkIdleTimeout()
+                self.rearmIdleTimer()
             }
         }
+        // The old 10 s poll acted up to 10 s after the deadline.
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .default)
+        idleTimer = timer
     }
 
     private func checkIdleTimeout() {
@@ -1438,6 +1483,8 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
                 self.connect(bookmark: bm, isRetry: true)
             }
         }
+        // The delay already carries up to 1 s of random jitter.
+        reconnectTimer?.tolerance = 0.5
     }
 
     public func updateDockBadge() {
@@ -1774,9 +1821,11 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         let epoch = connectionEpoch.value
         Task { @MainActor [weak self] in
             guard let self = self, epoch == self.connectionEpoch.value else { return }
-            self.tcpPingMs = tcpMs
-            self.udpPingMs = udpMs
-            self.usingUdpTunnel = usingUdpTunnel
+            // Observation notifies on every write; only write what changed (UDP replies keep
+            // the TCP value, so views showing only that one are not invalidated by them).
+            if self.tcpPingMs != tcpMs { self.tcpPingMs = tcpMs }
+            if self.udpPingMs != udpMs { self.udpPingMs = udpMs }
+            if self.usingUdpTunnel != usingUdpTunnel { self.usingUdpTunnel = usingUdpTunnel }
         }
     }
 
@@ -1784,7 +1833,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         let epoch = connectionEpoch.value
         Task { @MainActor [weak self] in
             guard let self = self, epoch == self.connectionEpoch.value else { return }
-            self.connectionInfo = info
+            if self.connectionInfo != info { self.connectionInfo = info }
             if !info.recordingAllowed && self.recorder.isRecording {
                 // The server changed its policy mid-session: stop and keep what was recorded so far.
                 let saved = self.recorder.stopRecording()
@@ -1843,6 +1892,11 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
             guard let self = self, epoch == self.connectionEpoch.value else { return }
             self.descriptions.contentChanged(channelId, fetch: self.fetchDescription)
         }
+    }
+
+    /// Audio worker thread; the engine applies it on the main actor.
+    nonisolated public func onLocalTransmissionChanged(transmitting: Bool) {
+        transmissionEdges.post(transmitting)
     }
 
     nonisolated public func onCommandFailed(command: String, reason: String) {

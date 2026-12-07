@@ -536,46 +536,16 @@ impl MumbleClient {
                 }
             });
 
-            // Talking timeout checker: runs every 100ms
-            let mixer_timeout = Arc::clone(&mixer_arc);
-            let cmd_tx_link = cmd_tx.clone();
-            let handler_timeout = Arc::clone(&handler_arc);
-            let state_timeout = Arc::clone(&state_arc);
-            let hc_timeout = Arc::clone(&hc_task);
-            let mut timeout_shutdown_rx = shutdown_rx.clone();
-            runner_arc.spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(100));
-                let mut last_context = (Vec::new(), String::new());
-                loop {
-                    tokio::select! {
-                        _ = interval.tick() => {
-                            let link_data = mixer_timeout.lock().unwrap().poll_link().unwrap_or_default();
-                            if link_data != last_context {
-                                let update = proto::UserState { plugin_context: Some(link_data.0.clone()),
-                                    plugin_identity: Some(link_data.1.clone()), ..Default::default() };
-                                let _ = cmd_tx_link.send(OutgoingCommand::Proto(TYPE_USER_STATE, update.encode_to_vec())).await;
-                                last_context = link_data;
-                            }
-                            let events = {
-                                if let Ok(mut mixer) = mixer_timeout.lock() {
-                                    mixer.check_talking_timeouts()
-                                } else {
-                                    vec![]
-                                }
-                            };
-                            for (session_id, is_talking, talking_state) in events {
-                                state_timeout.write().unwrap().set_user_talking(session_id, is_talking, talking_state);
-                                hc_timeout.talking_changed(session_id, talking_state);
-                                handler_timeout.on_user_talking_changed(session_id, is_talking, talking_state);
-                            }
-                            hc_timeout.sweep();
-                        }
-                        _ = timeout_shutdown_rx.changed() => {
-                            break;
-                        }
-                    }
-                }
-            });
+            // Talking ticker: every 100 ms while needed, else parked.
+            runner_arc.spawn(run_talking_ticker(
+                Arc::clone(&mixer_arc),
+                cmd_tx.clone(),
+                Arc::clone(&handler_arc),
+                Arc::clone(&state_arc),
+                Arc::clone(&hc_task),
+                shutdown_rx.clone(),
+                TICKER_IDLE_BACKSTOP,
+            ));
 
             // TLS Writer task
             let mut writer_shutdown_rx = shutdown_rx.clone();
@@ -671,6 +641,13 @@ impl MumbleClient {
                     }
                 }
             });
+
+            // UDP ping and receive tasks of the current UDP socket. A later
+            // full CryptSetup (the server's answer to a resync request)
+            // opens a new socket; the old pair is aborted then, so it does
+            // not keep pinging (sharing the crypt state's nonce) or
+            // receiving on the stale socket.
+            let mut udp_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
             // TLS Reader loop
             let mut ended_failed = false;
@@ -1353,6 +1330,9 @@ impl MumbleClient {
                                                 if udp.connect(peer).await.is_ok() {
                                                     let udp_shared = Arc::new(udp);
                                                     *udp_socket_holder.write().unwrap() = Some(Arc::clone(&udp_shared));
+                                                    for old in udp_tasks.drain(..) {
+                                                        old.abort();
+                                                    }
 
                                                     // UDP Ping heartbeat task (sends UDP Ping every 5s)
                                                     let udp_ping_sock = Arc::clone(&udp_shared);
@@ -1363,7 +1343,7 @@ impl MumbleClient {
                                                     let force_tcp_ping = Arc::clone(&force_tcp);
                                                     let udp_ping_clock = clock;
 
-                                                    runner_arc.spawn(async move {
+                                                    udp_tasks.push(runner_arc.spawn(async move {
                                                         let mut interval = tokio::time::interval(Duration::from_secs(5));
                                                         loop {
                                                             tokio::select! {
@@ -1390,13 +1370,14 @@ impl MumbleClient {
                                                                 }
                                                             }
                                                         }
-                                                    });
+                                                    }));
 
                                                     // UDP Receive loop
                                                     let udp_recv_sock = Arc::clone(&udp_shared);
                                                     let crypt_recv = Arc::clone(&crypt_arc);
                                                     let last_ping_recv = Arc::clone(&last_udp_ping_arc);
                                                     let mixer_recv = Arc::clone(&mixer_arc);
+                                                    let port_recv = Arc::clone(&audio_port_arc);
                                                     let state_recv = Arc::clone(&state_arc);
                                                     let handler_recv = Arc::clone(&handler_arc);
                                                     let self_priority_recv = Arc::clone(&self_priority_for_udp);
@@ -1408,7 +1389,7 @@ impl MumbleClient {
                                                     let udp_force_tcp = Arc::clone(&force_tcp);
                                                     let hc_udp = Arc::clone(&hc_task);
 
-                                                    runner_arc.spawn(async move {
+                                                    udp_tasks.push(runner_arc.spawn(async move {
                                                         let mut buf = [0u8; 2048];
                                                         let mut plain = [0u8; 2048];
                                                         let mut last_resync = Instant::now();
@@ -1470,7 +1451,13 @@ impl MumbleClient {
                                                                                         None
                                                                                     }
                                                                                 };
+                                                                                // After the mixer lock is released (see `voice_arrived`).
+                                                                                port_recv.voice_arrived();
                                                                                 if let Some((sess, talking, talking_state)) = talking_change {
+                                                                                    if talking {
+                                                                                        // The ticker detects the stop.
+                                                                                        hc_udp.wake_ticker();
+                                                                                    }
                                                                                     state_recv.write().unwrap().set_user_talking(sess, talking, talking_state);
                                                                                     hc_udp.talking_changed(sess, talking_state);
                                                                                     handler_recv.on_user_talking_changed(sess, talking, talking_state);
@@ -1484,7 +1471,7 @@ impl MumbleClient {
                                                                 }
                                                             }
                                                         }
-                                                    });
+                                                    }));
                                                 }
                                             }
                                         }
@@ -1504,7 +1491,13 @@ impl MumbleClient {
                                             None
                                         }
                                     };
+                                    // After the mixer lock is released (see `voice_arrived`).
+                                    audio_port_arc.voice_arrived();
                                     if let Some((sess, talking, talking_state)) = talking_change {
+                                        if talking {
+                                            // The ticker detects the stop.
+                                            hc_task.wake_ticker();
+                                        }
                                         state_arc.write().unwrap().set_user_talking(sess, talking, talking_state);
                                         hc_task.talking_changed(sess, talking_state);
                                         handler_arc.on_user_talking_changed(sess, talking, talking_state);
@@ -1931,6 +1924,12 @@ impl MumbleClient {
             // Plugins see `ServerDisconnected` (bounded wait) before the id is retired.
             hc_task.teardown().await;
             if was_cancelled { return; }
+            // The ticker has stopped: nothing else ends streams cut off
+            // mid-talk, which would keep the mixer (and the audio worker)
+            // from ever going idle.
+            if let Ok(mut mixer) = mixer_arc.lock() {
+                mixer.end_all_talking();
+            }
             let was_synced = {
                 let mut state = state_arc.write().unwrap();
                 let synced = state.is_synced;
@@ -2065,6 +2064,8 @@ impl MumbleClient {
             context: format!("Manual placement\0{}", context).into_bytes(),
             identity: String::new(),
         });
+        drop(mixer);
+        self.wake_ticker();
     }
     pub fn load_positional_plugin(&self, path: String) -> String {
         // Hosted by plugin_host (loaded once, polled on plugin-main); every
@@ -2085,6 +2086,10 @@ impl MumbleClient {
     }
     pub fn audio_metrics(&self) -> crate::AudioMetrics {
         let mut metrics = self.audio_port.metrics.lock().unwrap().clone();
+        // Level and frame count live in atomics: closed-gate capture updates
+        // them in the hardware callback without waking the worker.
+        metrics.mic_db = f32::from_bits(self.audio_port.mic_db_bits.load(Ordering::Relaxed));
+        metrics.mic_frames_processed = self.audio_port.mic_frames.load(Ordering::Relaxed);
         metrics.capture_overruns = self.audio_port.overruns.load(Ordering::Relaxed);
         metrics.playback_underruns = self.audio_port.underruns.load(Ordering::Relaxed);
         metrics
@@ -2093,6 +2098,8 @@ impl MumbleClient {
         self.audio_port
             .diagnostics
             .store(enabled, Ordering::Relaxed);
+        // Diagnostics keep the worker rendering and capturing.
+        self.audio_port.wake();
         if !enabled {
             // Stale sample vectors would otherwise be cloned by every
             // `audio_metrics()` call for the rest of the session.
@@ -2105,6 +2112,8 @@ impl MumbleClient {
         self.audio_port
             .loopback
             .store(mode.min(2), Ordering::Relaxed);
+        // Local preview keeps the worker rendering and capturing.
+        self.audio_port.wake();
     }
     pub fn audio_bitrate(&self) -> u32 {
         self.audio_mixer.lock().unwrap().bitrate()
@@ -2597,6 +2606,7 @@ impl MumbleClient {
             .lock()
             .unwrap()
             .configure_spatial(spatial, mumble_link, jitter_ms);
+        self.wake_ticker();
     }
 
     /// Returns frame_count stereo frames as L,R interleaved samples.
@@ -2759,7 +2769,23 @@ impl MumbleClient {
     }
 }
 
+impl Drop for MumbleClient {
+    fn drop(&mut self) {
+        // The parked audio worker only holds a `Weak`: wake it so it sees
+        // the client is gone and exits.
+        self.audio_port.wake();
+    }
+}
+
 impl MumbleClient {
+    /// Wake the current connection's talking ticker (listener configuration
+    /// changed).
+    fn wake_ticker(&self) {
+        if let Some(hc) = self.host_conn.read().unwrap().as_ref() {
+            hc.wake_ticker();
+        }
+    }
+
     /// Cached blob content, or `None` after sending one `RequestBlob`
     /// (`(textures, comments, descriptions)`) for an announced blob.
     fn fetch_blob<T: ?Sized + AsRef<[u8]>, R>(
@@ -2855,12 +2881,34 @@ impl MumbleClient {
         out[n..].fill(0.0);
     }
 
+    /// Whether the mixer has nothing to play (see [`AudioMixer::is_idle`]).
+    pub(crate) fn mixer_is_idle(&self) -> bool {
+        self.audio_mixer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_idle()
+    }
+
+    /// Feed a server voice packet as the receive paths do (tests).
+    #[cfg(test)]
+    pub(crate) fn inject_voice_for_test(&self, packet: crate::voice_packet::ServerVoicePacket) {
+        let _ = self
+            .audio_mixer
+            .lock()
+            .unwrap()
+            .process_incoming_voice(packet, 1.0, false, false);
+        self.audio_port.voice_arrived();
+    }
+
     /// The local capture gate opened or closed (called from the audio
     /// worker thread on every edge): record the local user's talking state
     /// and post `UserTalkingStateChanged` for our own session plus
     /// `TransmissionChanged` to plugins, as Mumble does for the local user.
+    /// The app hears every edge through `on_local_transmission_changed`
+    /// (connected or not), so it never polls `AudioMetrics::transmitting`.
     /// Never blocks (locks are short and released before posting).
     pub(crate) fn local_transmission_changed(&self, talking: bool) {
+        self.handler.on_local_transmission_changed(talking);
         let hc = self.host_conn.read().ok().and_then(|g| g.clone());
         if let Some(hc) = hc {
             post_local_transmission(&hc, &self.state, talking);
@@ -3382,6 +3430,94 @@ fn error_json(msg: &str) -> String {
     serde_json::json!({ "error": msg }).to_string()
 }
 
+/// Cadence of the talking ticker while it is active.
+const TICKER_INTERVAL: Duration = Duration::from_millis(100);
+/// Longest idle wait of the talking ticker: still runs the body (talking
+/// timeouts, the 60 s user retention in the mixer, the action sweep) as a
+/// backstop for a missed wake.
+pub(crate) const TICKER_IDLE_BACKSTOP: Duration = Duration::from_secs(60);
+
+/// Per-connection ticker: refreshes the positional listener (and advertises
+/// its context), detects talking stops (350 ms timeout) and sweeps overdue
+/// plugin server actions.
+///
+/// It runs on the 100 ms grid only while there is work: someone talking, a
+/// listener source to poll, a non-empty advertised context still to clear,
+/// or pending server actions. Otherwise it waits for
+/// [`ClientHostConn::wake_ticker`] (talking start, listener configuration,
+/// server action, positional source registration) or `idle_backstop`. A
+/// wake restarts the grid immediately, so the cadence while active (and
+/// with it the talking-stop timing) is the same as an always-on 100 ms
+/// interval.
+pub(crate) async fn run_talking_ticker(
+    mixer: Arc<Mutex<AudioMixer>>,
+    cmd_tx: mpsc::Sender<OutgoingCommand>,
+    handler: Arc<dyn MumbleEventHandler>,
+    state: Arc<RwLock<ClientState>>,
+    hc: Arc<ClientHostConn>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    idle_backstop: Duration,
+) {
+    let mut interval = tokio::time::interval(TICKER_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let wake = Arc::clone(&hc.ticker_wake);
+    let mut last_context: (Vec<u8>, String) = (Vec::new(), String::new());
+    loop {
+        let active = mixer.lock().map(|m| m.needs_tick()).unwrap_or(true)
+            || !last_context.0.is_empty()
+            || !last_context.1.is_empty()
+            || hc.has_pending();
+        if active {
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = shutdown_rx.changed() => break,
+            }
+        } else {
+            tokio::select! {
+                _ = wake.notified() => {
+                    // Re-evaluate; when active, the first tick is immediate.
+                    interval.reset_immediately();
+                    continue;
+                }
+                _ = tokio::time::sleep(idle_backstop) => {}
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+        hc.ticker_passes.fetch_add(1, Ordering::Relaxed);
+        let link_data = mixer.lock().unwrap().poll_link().unwrap_or_default();
+        if link_data != last_context {
+            let update = proto::UserState {
+                plugin_context: Some(link_data.0.clone()),
+                plugin_identity: Some(link_data.1.clone()),
+                ..Default::default()
+            };
+            let _ = cmd_tx
+                .send(OutgoingCommand::Proto(
+                    TYPE_USER_STATE,
+                    update.encode_to_vec(),
+                ))
+                .await;
+            last_context = link_data;
+        }
+        let events = {
+            if let Ok(mut mixer) = mixer.lock() {
+                mixer.check_talking_timeouts()
+            } else {
+                vec![]
+            }
+        };
+        for (session_id, is_talking, talking_state) in events {
+            state
+                .write()
+                .unwrap()
+                .set_user_talking(session_id, is_talking, talking_state);
+            hc.talking_changed(session_id, talking_state);
+            handler.on_user_talking_changed(session_id, is_talking, talking_state);
+        }
+        hc.sweep();
+    }
+}
+
 /// Correlates plugin server actions with Murmur's replies. Every pending
 /// action resolves exactly once (reply, denial, barrier, deadline or close).
 #[derive(Default)]
@@ -3392,6 +3528,10 @@ pub(crate) struct PendingActions {
 impl PendingActions {
     fn push(&mut self, p: PendingAction) {
         self.items.push(p);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     #[cfg(test)]
@@ -3512,6 +3652,32 @@ pub(crate) struct ClientHostConn {
     /// Serializes snapshot production (`refresh` / `patch_talking`) so an
     /// older rebuild never overwrites a newer one.
     snapshot_lock: parking_lot::Mutex<()>,
+    /// Wakes this connection's talking ticker out of its idle wait (see
+    /// [`run_talking_ticker`]). Registered in [`ticker_wakes`].
+    ticker_wake: Arc<tokio::sync::Notify>,
+    /// Ticker passes that ran the body (tests and diagnostics).
+    ticker_passes: AtomicU64,
+}
+
+/// Wake handles of every live connection's talking ticker.
+fn ticker_wakes() -> &'static std::sync::Mutex<Vec<std::sync::Weak<tokio::sync::Notify>>> {
+    static WAKES: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<tokio::sync::Notify>>>> =
+        std::sync::OnceLock::new();
+    WAKES.get_or_init(Default::default)
+}
+
+/// Wake every connection's talking ticker so it re-evaluates whether it must
+/// run (a positional plugin published its first frame). Cheap; not real-time
+/// safe.
+pub(crate) fn wake_all_tickers() {
+    let mut list = ticker_wakes().lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| match w.upgrade() {
+        Some(n) => {
+            n.notify_one();
+            true
+        }
+        None => false,
+    });
 }
 
 fn read_lock<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -3550,9 +3716,28 @@ impl ClientHostConn {
             clock,
             actions: parking_lot::Mutex::new(PendingActions::default()),
             snapshot_lock: parking_lot::Mutex::new(()),
+            ticker_wake: Arc::new(tokio::sync::Notify::new()),
+            ticker_passes: AtomicU64::new(0),
         });
+        {
+            let mut list = ticker_wakes().lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|w| w.strong_count() > 0);
+            list.push(Arc::downgrade(&hc.ticker_wake));
+        }
         hc.refresh();
         hc
+    }
+
+    /// Wake the talking ticker (someone started talking, a listener source
+    /// or a pending server action appeared). A wake before the ticker waits
+    /// is kept (Notify permit), so none is lost.
+    pub(crate) fn wake_ticker(&self) {
+        self.ticker_wake.notify_one();
+    }
+
+    /// Whether plugin server actions await resolution (swept by the ticker).
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.actions.lock().is_empty()
     }
 
     /// The registry id, once registered.
@@ -3564,9 +3749,12 @@ impl ClientHostConn {
     pub(crate) fn register(self: &Arc<Self>) -> ConnId {
         *self.id.get_or_init(|| {
             let dyn_conn: Arc<dyn HostConnection> = Arc::clone(self) as Arc<dyn HostConnection>;
-            crate::plugin_host::manager()
+            let id = crate::plugin_host::manager()
                 .connections
-                .register(&dyn_conn, self.mine)
+                .register(&dyn_conn, self.mine);
+            // Audio hooks bound to this id need an idle worker running.
+            crate::audio_io::wake_all_workers();
+            id
         })
     }
 
@@ -3989,6 +4177,9 @@ impl HostConnection for ClientHostConn {
             query,
             deadline: Instant::now() + SERVER_ACTION_TIMEOUT,
         });
+        drop(pending);
+        // The ticker resolves the action at its deadline.
+        self.wake_ticker();
         Ok(())
     }
 
@@ -4800,6 +4991,297 @@ mod plugin_host_tests {
             .is_err());
         assert!(r.rx.try_recv().is_err());
         assert_eq!(r.hc.actions.lock().len(), 0);
+    }
+
+    #[test]
+    fn server_action_wakes_the_ticker() {
+        let mut r = rig(16);
+        sync(&r, 3);
+        assert!(!r.hc.has_pending());
+        r.hc.perform_server_action(
+            PluginId(2),
+            1,
+            ServerAction::SetComment { html: "x".into() },
+        )
+        .unwrap();
+        assert!(r.hc.has_pending());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        // The wake is kept as a permit until the ticker waits.
+        let woke = rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(50), r.hc.ticker_wake.notified())
+                .await
+                .is_ok()
+        });
+        assert!(woke);
+        while r.rx.try_recv().is_ok() {}
+    }
+
+    #[test]
+    fn wake_all_tickers_reaches_every_connection() {
+        let (a, b) = (rig(4), rig(4));
+        wake_all_tickers();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        for r in [&a, &b] {
+            let woke = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(50), r.hc.ticker_wake.notified())
+                    .await
+                    .is_ok()
+            });
+            assert!(woke);
+        }
+    }
+
+    /// An unlinked positional source gives the tickers nothing to poll;
+    /// the first published frame wakes them, later frames do not.
+    #[test]
+    fn first_positional_frame_wakes_tickers() {
+        use crate::plugin_host::positional::{
+            Poller, PositionalFrame, ProcessList, Source, SourceKey,
+        };
+        struct Linked;
+        impl Source for Linked {
+            fn key(&self) -> SourceKey {
+                SourceKey::Legacy(u64::MAX - 7)
+            }
+            fn name(&self) -> String {
+                "linked".into()
+            }
+            fn try_link(&self, _: &ProcessList) -> u8 {
+                0 // MUMBLE_PDEC_OK
+            }
+            fn fetch(&self) -> Option<PositionalFrame> {
+                Some(PositionalFrame::default())
+            }
+            fn unlink(&self) {}
+            fn context_connection(&self) -> Option<crate::plugin_host::connections::ConnId> {
+                None
+            }
+        }
+        let r = rig(4);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let woke = |r: &Rig| {
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(50), r.hc.ticker_wake.notified())
+                    .await
+                    .is_ok()
+            })
+        };
+        while woke(&r) {}
+        let p = Poller::new(|_, _, _| true, ProcessList::default);
+        p.add(Arc::new(Linked));
+        let t0 = Instant::now();
+        p.tick(t0);
+        assert!(p.frame().is_some());
+        assert!(woke(&r), "the first frame must wake the tickers");
+    }
+
+    /// Records talking changes with their time.
+    #[derive(Default)]
+    struct TalkLog(std::sync::Mutex<Vec<(u32, bool, Instant)>>);
+    impl MumbleEventHandler for TalkLog {
+        fn on_server_identity_challenge(&self, _: crate::ServerIdentityChallenge) {}
+        fn on_channel_acl_received(&self, _: crate::ChannelAcl) {}
+        fn on_connection_status_changed(&self, _: ConnectionStatus) {}
+        fn on_channels_updated(&self, _: Vec<ChannelInfo>) {}
+        fn on_users_updated(&self, _: Vec<UserInfo>) {}
+        fn on_user_talking_changed(&self, session: u32, talking: bool, _: TalkingState) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((session, talking, Instant::now()));
+        }
+        fn on_chat_message(&self, _: ChatMessage) {}
+        fn on_ping_updated(&self, _: f32, _: f32, _: bool) {}
+        fn on_server_connection_info_updated(&self, _: ServerConnectionInfo) {}
+        fn on_registered_users_updated(&self, _: Vec<RegisteredUser>) {}
+        fn on_ban_list_updated(&self, _: Vec<BanEntryInfo>) {}
+        fn on_user_stats_received(&self, _: UserStatsInfo) {}
+        fn on_connection_error(&self, _: ConnectionErrorKind, _: String) {}
+        fn on_command_failed(&self, _: String, _: String) {}
+        fn on_user_texture_changed(&self, _: u32) {}
+        fn on_user_comment_changed(&self, _: u32) {}
+        fn on_channel_description_changed(&self, _: u32) {}
+        fn on_local_transmission_changed(&self, _: bool) {}
+    }
+
+    fn talk_packet(session: u32) -> crate::voice_packet::ServerVoicePacket {
+        let mut encoder =
+            opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut buffer = [0u8; 1024];
+        let size = encoder.encode_float(&[0.2; 960], &mut buffer).unwrap();
+        crate::voice_packet::ServerVoicePacket {
+            volume_adjustment: 1.0,
+            codec: 4,
+            target: 0,
+            session_id: session,
+            sequence: 0,
+            is_terminator: false,
+            opus_payload: buffer[..size].to_vec(),
+            positional_data: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn talking_ticker_parks_while_idle_and_runs_while_needed() {
+        // A positional frame published on the global poller by another
+        // test keeps every ticker active; the idle checks then do not apply.
+        let no_sources = || crate::plugin_host::positional::current().is_none();
+        let mut r = rig(64);
+        sync(&r, 3);
+        let mixer = Arc::new(Mutex::new(AudioMixer::new().unwrap()));
+        let log = Arc::new(TalkLog::default());
+        let handler: Arc<dyn MumbleEventHandler> = log.clone();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(64);
+        let passes = || r.hc.ticker_passes.load(Ordering::SeqCst);
+        let task = tokio::spawn(run_talking_ticker(
+            Arc::clone(&mixer),
+            tx,
+            handler,
+            Arc::clone(&r.state),
+            Arc::clone(&r.hc),
+            shutdown_rx,
+            Duration::from_secs(60),
+        ));
+
+        // Idle: the body does not run at all. Retried: a positional source
+        // registered for a moment by a parallel test legitimately runs it.
+        async fn stays_idle(passes: impl Fn() -> u64, no_sources: impl Fn() -> bool) -> bool {
+            for _ in 0..8 {
+                let (clean, before) = (no_sources(), passes());
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if !(clean && no_sources()) {
+                    continue;
+                }
+                if passes() == before {
+                    return true;
+                }
+            }
+            // Sources were registered throughout: nothing to check.
+            !no_sources()
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            stays_idle(passes, no_sources).await,
+            "an idle ticker must not run"
+        );
+
+        // Someone starts talking (as the voice receive paths do).
+        let start = mixer
+            .lock()
+            .unwrap()
+            .process_incoming_voice(talk_packet(9), 1.0, false, false);
+        assert_eq!(start, Some((9, true, TalkingState::Talking)));
+        let t0 = Instant::now();
+        r.hc.wake_ticker();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let stopped_at = loop {
+            if let Some(&(_, _, at)) = log.0.lock().unwrap().iter().find(|e| e.0 == 9 && !e.1) {
+                break at;
+            }
+            assert!(Instant::now() < deadline, "talking stop never detected");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let after = stopped_at.duration_since(t0);
+        // 350 ms timeout on a 100 ms grid, same as the always-on interval.
+        assert!(
+            after >= Duration::from_millis(350) && after < Duration::from_millis(700),
+            "stop after {after:?}"
+        );
+        assert!(passes() >= 4, "ran on the 100 ms grid while talking");
+
+        // Back to idle once nobody talks.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            stays_idle(passes, no_sources).await,
+            "idle again after the stop"
+        );
+
+        // A pending server action keeps it running until it resolves.
+        r.hc.perform_server_action(
+            PluginId(2),
+            1,
+            ServerAction::SetComment { html: "x".into() },
+        )
+        .unwrap();
+        let before = passes();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            passes() >= before + 2,
+            "sweeps run while an action is pending"
+        );
+        r.hc.actions.lock().close();
+
+        // Manual listener: polled, its context advertised, then cleared.
+        // (A plugin frame published by a parallel test may have been
+        // advertised before: wait for the expected context.)
+        async fn context_sent(rx: &mut mpsc::Receiver<OutgoingCommand>, want: &[u8]) -> bool {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while let Ok(Some(cmd)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                if let OutgoingCommand::Proto(TYPE_USER_STATE, p) = cmd {
+                    let us = proto::UserState::decode(&p[..]).unwrap();
+                    if us.plugin_context.as_deref() == Some(want) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        mixer.lock().unwrap().manual_listener = Some(crate::positional::LinkFrame {
+            avatar: [0.0; 3],
+            camera: [0.0; 3],
+            front: [0.0, 0.0, 1.0],
+            top: [0.0, 1.0, 0.0],
+            context: b"Manual placement\0ctx".to_vec(),
+            identity: String::new(),
+        });
+        r.hc.wake_ticker();
+        assert!(context_sent(&mut rx, b"Manual placement\0ctx").await);
+        mixer.lock().unwrap().manual_listener = None;
+        if no_sources() && crate::plugin_host::positional::current().is_none() {
+            // No wake needed: it stays active until the empty context is sent.
+            assert!(context_sent(&mut rx, b"").await, "context cleared");
+        }
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("ticker exits on shutdown")
+            .unwrap();
+        while r.rx.try_recv().is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn talking_ticker_backstop_runs_the_body() {
+        let r = rig(8);
+        let mixer = Arc::new(Mutex::new(AudioMixer::new().unwrap()));
+        let handler: Arc<dyn MumbleEventHandler> = Arc::new(TalkLog::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (tx, _rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_talking_ticker(
+            mixer,
+            tx,
+            handler,
+            Arc::clone(&r.state),
+            Arc::clone(&r.hc),
+            shutdown_rx,
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(r.hc.ticker_passes.load(Ordering::SeqCst) >= 2);
+        drop(shutdown_tx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("ticker exits when the shutdown sender is gone")
+            .unwrap();
     }
 
     #[tokio::test]

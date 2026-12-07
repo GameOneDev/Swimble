@@ -6520,6 +6520,144 @@ public func FfiConverterTypeTalkingState_lower(_ value: TalkingState) -> RustBuf
 
 
 
+/**
+ * Told when the local-control queue gains commands, so the app can drain it
+ * with `take_local_commands` instead of polling. Called from the socket
+ * thread; implementations should hop to their own executor.
+ */
+public protocol LocalCommandListener: AnyObject, Sendable {
+
+    func onLocalCommandsAvailable()
+
+}
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceLocalCommandListener {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceLocalCommandListener = UniffiVTableCallbackInterfaceLocalCommandListener(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterCallbackInterfaceLocalCommandListener.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface LocalCommandListener: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterCallbackInterfaceLocalCommandListener.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface LocalCommandListener: handle missing in uniffiClone")
+            }
+        },
+        onLocalCommandsAvailable: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceLocalCommandListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onLocalCommandsAvailable(
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceLocalCommandListener> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceLocalCommandListener>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitLocalCommandListener() {
+    uniffi_mumble_core_fn_init_callback_vtable_localcommandlistener(UniffiCallbackInterfaceLocalCommandListener.vtablePtr)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceLocalCommandListener {
+    fileprivate static let handleMap = UniffiHandleMap<LocalCommandListener>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceLocalCommandListener : FfiConverter {
+    typealias SwiftType = LocalCommandListener
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterCallbackInterfaceLocalCommandListener_lift(_ handle: UInt64) throws -> LocalCommandListener {
+    return try FfiConverterCallbackInterfaceLocalCommandListener.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterCallbackInterfaceLocalCommandListener_lower(_ v: LocalCommandListener) -> UInt64 {
+    return FfiConverterCallbackInterfaceLocalCommandListener.lower(v)
+}
+
+
+
+
 public protocol MumbleEventHandler: AnyObject, Sendable {
 
     func onServerIdentityChallenge(challenge: ServerIdentityChallenge)
@@ -6573,6 +6711,15 @@ public protocol MumbleEventHandler: AnyObject, Sendable {
      * `MumbleClient::channel_description`.
      */
     func onChannelDescriptionChanged(channelId: UInt32)
+
+    /**
+     * The local capture gate opened (`true`) or closed (`false`): the
+     * microphone started or stopped transmitting (or, with no connection,
+     * would have). Called on the audio worker thread on every edge only,
+     * including a final `false` when audio deactivates mid-transmission;
+     * independent of the connection, so local loopback previews see it too.
+     */
+    func onLocalTransmissionChanged(transmitting: Bool)
 
 }
 
@@ -7008,6 +7155,30 @@ fileprivate struct UniffiCallbackInterfaceMumbleEventHandler {
                 }
                 return uniffiObj.onChannelDescriptionChanged(
                      channelId: try FfiConverterUInt32.lift(channelId)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onLocalTransmissionChanged: { (
+            uniffiHandle: UInt64,
+            transmitting: Int8,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceMumbleEventHandler.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onLocalTransmissionChanged(
+                     transmitting: try FfiConverterBool.lift(transmitting)
                 )
             }
 
@@ -7659,6 +7830,18 @@ public func pingMumbleServer(host: String, port: UInt16, timeoutMs: UInt64)async
             errorHandler: FfiConverterTypeMumbleError_lift
         )
 }
+/**
+ * Registers the listener told about newly queued commands (replacing any
+ * previous one). If commands are already waiting it is called once right
+ * away, so nothing queued before registration is stranded.
+ */
+public func setLocalCommandListener(listener: LocalCommandListener)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_func_set_local_command_listener(
+        FfiConverterCallbackInterfaceLocalCommandListener_lower(listener),uniffiCallStatus
+    )
+}
+}
 public func startLocalControl() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -7705,6 +7888,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mumble_core_checksum_func_ping_mumble_server() != 61090) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_func_set_local_command_listener() != 33598) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mumble_core_checksum_func_start_local_control() != 664) {
@@ -8199,8 +8385,15 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mumble_core_checksum_method_mumbleeventhandler_on_channel_description_changed() != 1010) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mumble_core_checksum_method_mumbleeventhandler_on_local_transmission_changed() != 3346) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_localcommandlistener_on_local_commands_available() != 53173) {
+        return InitializationResult.apiChecksumMismatch
+    }
 
     uniffiCallbackInitPluginUiDelegate()
+    uniffiCallbackInitLocalCommandListener()
     uniffiCallbackInitMumbleEventHandler()
     return InitializationResult.ok
 }()

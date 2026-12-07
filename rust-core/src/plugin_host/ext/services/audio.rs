@@ -381,6 +381,9 @@ unsafe extern "C" fn create_source(
         if !registered {
             return SWIMBLE_DETACHED;
         }
+        // An idle audio worker renders (local) or captures (transmitted)
+        // again while the source exists.
+        crate::audio_io::wake_all_workers();
         out_source.write(id);
         SWIMBLE_OK
     })
@@ -534,6 +537,25 @@ fn mix_local_ring(s: &Source, ring: &mut Consumer<f32>, out: &mut [f32], ch: usi
             out[f] += 0.5 * (left + v) * g;
         }
     });
+}
+
+/// Whether any local-playback source exists (the audio worker keeps
+/// rendering while one does). Real-time safe.
+pub fn has_local_sources() -> bool {
+    registry()
+        .load()
+        .iter()
+        .any(|s| s.local && !s.destroyed.load(Ordering::Acquire))
+}
+
+/// Whether any transmitted source of `conn` exists (the capture path then
+/// needs every block, including closed-gate ones, to discard its audio in
+/// real time). Real-time safe.
+pub fn has_transmitted(conn: ConnId) -> bool {
+    registry()
+        .load()
+        .iter()
+        .any(|s| s.conn == Some(conn) && !s.destroyed.load(Ordering::Acquire))
 }
 
 /// Mix transmitted sources for `conn` into the outgoing mono 48 kHz frame.

@@ -543,9 +543,50 @@ impl AudioMixer {
         }
     }
 
+    /// Whether an outgoing mic stream is open (its terminator not sent).
+    #[cfg(test)]
+    pub(crate) fn mic_active(&self) -> bool {
+        self.mic_active
+    }
+
     #[cfg(test)]
     pub(crate) fn user_volume(&self, session_id: u32) -> Option<f32> {
         self.users.get(&session_id).map(|u| u.volume)
+    }
+
+    /// Whether rendering would produce nothing but silence until a new
+    /// voice packet arrives: no user is primed (playing, including PLC and
+    /// the jitter-queue tail) or holds queued packets or decoded audio.
+    /// Plugin playback sources are not covered (see the audio worker).
+    pub fn is_idle(&self) -> bool {
+        self.users
+            .values()
+            .all(|u| !u.primed && u.packets.is_empty() && u.jitter_queue.is_empty())
+    }
+
+    /// Whether any user is marked talking (their stop is detected by
+    /// [`check_talking_timeouts`](Self::check_talking_timeouts)).
+    pub fn any_talking(&self) -> bool {
+        self.users.values().any(|u| u.is_talking)
+    }
+
+    /// Whether [`poll_link`](Self::poll_link) can produce anything: a
+    /// manual listener, Mumble Link, a frame published by a linked
+    /// positional plugin (a registered source that is not linked, e.g. no
+    /// game running, gives nothing to poll; publishing the first frame wakes
+    /// the tickers), or a listener still set from an earlier poll (one more
+    /// poll clears it).
+    pub fn needs_listener_poll(&self) -> bool {
+        self.manual_listener.is_some()
+            || self.link.is_some()
+            || self.listener.is_some()
+            || crate::plugin_host::positional::current().is_some()
+    }
+
+    /// Whether the connection's 100 ms ticker must run (see
+    /// `client::run_talking_ticker`).
+    pub fn needs_tick(&self) -> bool {
+        self.any_talking() || self.needs_listener_poll()
     }
 
     pub fn reset(&mut self) {
@@ -822,6 +863,24 @@ impl AudioMixer {
         }
     }
 
+    /// The connection ended without `disconnect` (which resets the mixer):
+    /// no ticker will time out the users still marked talking, so end
+    /// their streams here. Like a render after the timeout, a user with
+    /// nothing left to play is unprimed at once (otherwise the mixer is
+    /// never idle and the audio worker keeps rendering silence); queued
+    /// audio still plays out and unprimes on its last render.
+    pub fn end_all_talking(&mut self) {
+        for u in self.users.values_mut() {
+            u.is_talking = false;
+            u.talking_state = TalkingState::Passive;
+            if u.packets.is_empty() && u.jitter_queue.is_empty() {
+                u.primed = false;
+                u.sequence = None;
+                u.last_arrival = None;
+            }
+        }
+    }
+
     /// Checks for talking timeouts on all active user streams.
     /// Returns list of (session_id, false, TalkingState::Passive) events for silent streams.
     pub fn check_talking_timeouts(&mut self) -> Vec<(u32, bool, TalkingState)> {
@@ -978,6 +1037,142 @@ mod tests {
         m.process_incoming_voice(packet, 1.0, false, false);
         assert_eq!(m.users[&1].jitter_queue.len(), len);
     }
+    #[test]
+    fn idle_until_voice_arrives_and_again_once_played_out() {
+        let mut m = AudioMixer::new().unwrap();
+        assert!(m.is_idle());
+        let mut encoder =
+            opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut buffer = [0u8; 1024];
+        let size = encoder.encode_float(&[0.2; 960], &mut buffer).unwrap();
+        for sequence in [0u64, 2] {
+            m.process_incoming_voice(
+                ServerVoicePacket {
+                    volume_adjustment: 1.0,
+                    codec: 4,
+                    target: 0,
+                    session_id: 1,
+                    sequence,
+                    is_terminator: sequence == 2,
+                    opus_payload: buffer[..size].to_vec(),
+                    positional_data: None,
+                },
+                1.0,
+                false,
+                false,
+            );
+        }
+        // Queued but not yet primed: not idle (priming needs renders).
+        assert!(!m.is_idle());
+        std::thread::sleep(Duration::from_millis(15));
+        let mut out = vec![0.0; 960];
+        let mut renders = 0;
+        while !m.is_idle() {
+            m.render(480, false, &mut out);
+            renders += 1;
+            assert!(renders < 50, "the stream must play out");
+        }
+        assert!(renders >= 4, "two 20 ms packets need four 10 ms renders");
+    }
+
+    #[test]
+    fn connection_end_lets_a_mid_talk_mixer_go_idle() {
+        let (mut m, mut c) = fixture();
+        // Cut off mid-talk: talking, primed, its last audio already played.
+        let mut cut = speaker(1, 0.3);
+        cut.jitter_queue.clear();
+        cut.is_talking = true;
+        cut.talking_state = TalkingState::Talking;
+        cut.last_packet_time = Instant::now() - Duration::from_secs(5);
+        m.users.insert(1, cut);
+        // Still talking with audio queued: it plays out first.
+        let mut tail = speaker(2, 0.2);
+        tail.is_talking = true;
+        m.users.insert(2, tail);
+        c.render(&mut m, 480, false);
+        c.render(&mut m, 240, false);
+        // No ticker any more: renders alone never end user 1's stream.
+        assert!(m.users[&1].primed && !m.is_idle());
+        m.end_all_talking();
+        assert!(!m.any_talking());
+        assert!(!m.users[&1].primed);
+        assert_eq!(m.users[&2].talking_state, TalkingState::Passive);
+        assert!(m.users[&2].primed, "user 2 still has audio to play");
+        let mut renders = 0;
+        while !m.is_idle() {
+            c.render(&mut m, 480, false);
+            renders += 1;
+            assert!(renders < 10, "the queued tail must play out");
+        }
+        assert!(renders >= 1);
+    }
+
+    #[test]
+    fn tick_demand_follows_talking_and_listener_sources() {
+        // Other tests may register positional sources on the global poller.
+        let plugin_sources = || crate::plugin_host::positional::current().is_some();
+        let mut m = AudioMixer::new().unwrap();
+        assert!(!m.any_talking());
+        assert_eq!(m.needs_tick(), plugin_sources());
+
+        let mut encoder =
+            opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip).unwrap();
+        let mut buffer = [0u8; 1024];
+        let size = encoder.encode_float(&[0.2; 960], &mut buffer).unwrap();
+        let start = m.process_incoming_voice(
+            ServerVoicePacket {
+                volume_adjustment: 1.0,
+                codec: 4,
+                target: 0,
+                session_id: 7,
+                sequence: 0,
+                is_terminator: false,
+                opus_payload: buffer[..size].to_vec(),
+                positional_data: None,
+            },
+            1.0,
+            false,
+            false,
+        );
+        assert_eq!(start, Some((7, true, TalkingState::Talking)));
+        assert!(m.any_talking() && m.needs_tick());
+        // Talking ends by timeout only after TALKING_TIMEOUT.
+        assert!(m.check_talking_timeouts().is_empty());
+        std::thread::sleep(TALKING_TIMEOUT + Duration::from_millis(20));
+        assert_eq!(
+            m.check_talking_timeouts(),
+            vec![(7, false, TalkingState::Passive)]
+        );
+        assert!(!m.any_talking());
+
+        // Manual listener: polled while set, and once more after it is
+        // cleared so the listener (and the advertised context) is reset.
+        m.manual_listener = Some(crate::positional::LinkFrame {
+            avatar: [0.0; 3],
+            camera: [0.0; 3],
+            front: [0.0, 0.0, 1.0],
+            top: [0.0, 1.0, 0.0],
+            context: b"Manual placement\0x".to_vec(),
+            identity: String::new(),
+        });
+        assert!(m.needs_listener_poll());
+        assert!(m.poll_link().is_some());
+        m.manual_listener = None;
+        assert!(
+            m.needs_listener_poll(),
+            "a stale listener needs one more poll"
+        );
+        let context = m.poll_link();
+        if crate::plugin_host::positional::current().is_none() {
+            assert_eq!(context, None);
+            assert!(m.listener.is_none());
+        }
+        assert_eq!(
+            m.needs_listener_poll(),
+            m.listener.is_some() || plugin_sources()
+        );
+    }
+
     #[test]
     fn reordered_packets_are_decoded_in_sequence_and_gaps_use_concealment() {
         let (mut mixer, mut output) = fixture();

@@ -10,8 +10,11 @@
 //!   `fetchPositionalData` on a 20 ms timer while linked; a `false` return
 //!   unlinks and calls `shutdownPositionalData`.
 //! * Every call into a plugin happens on plugin-main: a small ticker thread
-//!   (`swimble-positional`) posts one tick job every [`FETCH_INTERVAL`] while
-//!   at least one source is registered (never more than one in flight).
+//!   (`swimble-positional`) posts one tick job whenever [`Poller::next_due`]
+//!   says one is due (every [`FETCH_INTERVAL`] while linked, every
+//!   [`INIT_INTERVAL`] while searching; never more than one in flight) and
+//!   otherwise stays parked. It is unparked when sources are added or
+//!   removed and when a source links or unlinks.
 //! * Frames are published with [`publish`] (lock-free `ArcSwap`); each audio
 //!   mixer reads [`current`] without taking any lock, replacing the polling
 //!   under the mixer mutex (`audio_mixer.rs`). A frame with non-finite values
@@ -378,6 +381,8 @@ struct State {
     entries: Vec<Entry>,
     linked: Option<SourceKey>,
     last_init: Option<Instant>,
+    /// Time of the last fetch tick while linked.
+    last_fetch: Option<Instant>,
     /// Context last sent: (connection, context, identity).
     sent: Option<(ConnId, Vec<u8>, String)>,
     /// Sending `sent` failed: send it again on the next fetch even if the
@@ -438,6 +443,8 @@ impl Poller {
         });
         // Try the newcomer on the next tick.
         st.last_init = None;
+        drop(st);
+        wake_ticker();
     }
 
     /// Unregister a source; calls `shutdownPositionalData` if it was linked.
@@ -455,6 +462,8 @@ impl Poller {
             src.unlink();
             self.unlinked();
         }
+        // The deadline may have moved out (or gone).
+        wake_ticker();
     }
 
     /// Clear the frame and the sent context after an unlink. `last_init`
@@ -465,10 +474,29 @@ impl Poller {
         let sends = {
             let mut st = self.state.lock();
             st.linked = None;
+            st.last_fetch = None;
             self.slot.store(None);
             Self::context_change(&mut st, None)
         };
+        // Back to the init cadence (or nothing to do).
+        wake_ticker();
         self.run(sends);
+    }
+
+    /// When the next [`Poller::tick`] should run: [`FETCH_INTERVAL`] after
+    /// the last fetch while linked; otherwise [`INIT_INTERVAL`] after the
+    /// last link attempt (immediately if none yet) while any source can
+    /// still link; `None` when nothing can happen until a source is added.
+    /// A returned instant may be at or before `now` (due already).
+    pub fn next_due(&self, now: Instant) -> Option<Instant> {
+        let st = self.state.lock();
+        if st.linked.is_some() {
+            return Some(st.last_fetch.map_or(now, |t| t + FETCH_INTERVAL));
+        }
+        if st.entries.iter().any(|e| !e.perm_failed) {
+            return Some(st.last_init.map_or(now, |t| t + INIT_INTERVAL));
+        }
+        None
     }
 
     /// Compute the context messages for moving from the last sent context to
@@ -536,6 +564,7 @@ impl Poller {
                 .map(|e| Arc::clone(&e.src))
         };
         if let Some(src) = linked {
+            self.state.lock().last_fetch = Some(now);
             self.fetch_linked(&src);
             return;
         }
@@ -572,7 +601,10 @@ impl Poller {
             match code {
                 Pdec::OK => {
                     st.linked = Some(src.key());
+                    st.last_fetch = Some(now);
                     drop(st);
+                    // Switch the ticker to the fetch cadence.
+                    wake_ticker();
                     // Mumble fetches right after linking.
                     self.fetch_linked(&src);
                     return;
@@ -591,6 +623,7 @@ impl Poller {
             }
             Some(frame) => {
                 let conn = src.context_connection();
+                let mut appeared = false;
                 let sends = {
                     let mut st = self.state.lock();
                     if st.linked != Some(src.key()) {
@@ -601,12 +634,17 @@ impl Poller {
                         Some((conn, frame.context.clone(), frame.identity.clone())),
                     );
                     if frame.is_finite() {
-                        self.slot.store(Some(Arc::new(frame)));
+                        appeared = self.slot.swap(Some(Arc::new(frame))).is_none();
                     } else {
                         self.slot.store(None);
                     }
                     sends
                 };
+                if appeared {
+                    // Connection tickers poll the listener only while a
+                    // frame is published (see `needs_listener_poll`).
+                    crate::client::wake_all_tickers();
+                }
                 self.run(sends);
             }
         }
@@ -653,18 +691,45 @@ pub fn poller() -> &'static Poller {
 }
 
 static TICK_PENDING: AtomicBool = AtomicBool::new(false);
+/// The ticker thread, once started (for [`wake_ticker`]).
+static TICKER: OnceLock<std::thread::Thread> = OnceLock::new();
 
-fn ensure_ticker() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        let r = std::thread::Builder::new()
-            .name("swimble-positional".into())
-            .spawn(|| loop {
-                if poller().is_empty() {
-                    std::thread::park_timeout(Duration::from_millis(250));
-                    continue;
-                }
-                std::thread::sleep(FETCH_INTERVAL);
+/// Make the ticker re-read [`Poller::next_due`]. A wake that arrives before
+/// it parks is kept as the park token, so none is lost; a spurious one only
+/// costs a re-check.
+fn wake_ticker() {
+    if let Some(t) = TICKER.get() {
+        t.unpark();
+    }
+}
+
+/// What the ticker does for a given deadline.
+#[derive(Debug, PartialEq)]
+enum TickerStep {
+    /// Nothing scheduled: park until woken.
+    Park,
+    /// Park until the deadline (or a wake), then re-check.
+    Wait(Duration),
+    /// Due: post a tick.
+    Tick,
+}
+
+fn ticker_step(due: Option<Instant>, now: Instant) -> TickerStep {
+    match due {
+        None => TickerStep::Park,
+        Some(d) if d > now => TickerStep::Wait(d - now),
+        Some(_) => TickerStep::Tick,
+    }
+}
+
+fn ticker_loop() {
+    let _ = TICKER.set(std::thread::current());
+    loop {
+        let now = Instant::now();
+        match ticker_step(poller().next_due(now), now) {
+            TickerStep::Park => std::thread::park(),
+            TickerStep::Wait(d) => std::thread::park_timeout(d),
+            TickerStep::Tick => {
                 if !TICK_PENDING.swap(true, Ordering::AcqRel) {
                     let posted = plugin_main().post(|| {
                         poller().tick(Instant::now());
@@ -674,7 +739,22 @@ fn ensure_ticker() {
                         TICK_PENDING.store(false, Ordering::Release);
                     }
                 }
-            });
+                // The deadline moves once the tick has run on plugin-main;
+                // until then (or while one is still in flight) it reads as
+                // due. Wait one fetch period instead of spinning, as the old
+                // fixed 20 ms timer did.
+                std::thread::park_timeout(FETCH_INTERVAL);
+            }
+        }
+    }
+}
+
+fn ensure_ticker() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let r = std::thread::Builder::new()
+            .name("swimble-positional".into())
+            .spawn(ticker_loop);
         if let Err(e) = r {
             eprintln!("[plugins] positional ticker failed to start: {e}");
         }
@@ -980,6 +1060,79 @@ mod tests {
         assert_eq!(sent.lock()[3], empty);
         p.tick(t0 + Duration::from_millis(100));
         assert_eq!(sent.lock().len(), 4);
+    }
+
+    #[test]
+    fn next_due_follows_link_state() {
+        let (p, _sent, log) = poller_with_log();
+        let t0 = Instant::now();
+        // Nothing registered: nothing to do, ever.
+        assert_eq!(p.next_due(t0), None);
+        let m = Mock::new(1, &log);
+        *m.link.lock() = vec![Pdec::ERROR_TEMP, Pdec::OK];
+        *m.fetch.lock() = vec![Some(frame(b"", "", 1.0)); 2];
+        p.add(m.clone());
+        // A newcomer is due at once.
+        assert_eq!(p.next_due(t0), Some(t0));
+        // Failed attempt: the next one a second later, not every 20 ms.
+        p.tick(t0);
+        assert_eq!(p.next_due(t0), Some(t0 + INIT_INTERVAL));
+        // Linked (with the immediate fetch): fetch cadence from there.
+        let t1 = t0 + INIT_INTERVAL;
+        p.tick(t1);
+        assert_eq!(p.linked(), Some(SourceKey::Legacy(1)));
+        assert_eq!(p.next_due(t1), Some(t1 + FETCH_INTERVAL));
+        let t2 = t1 + FETCH_INTERVAL;
+        p.tick(t2);
+        assert_eq!(p.next_due(t2), Some(t2 + FETCH_INTERVAL));
+        // Fetch fails: unlinked, relink throttled from the last attempt.
+        p.tick(t2 + FETCH_INTERVAL);
+        assert!(p.linked().is_none());
+        assert_eq!(p.next_due(t2), Some(t1 + INIT_INTERVAL));
+        // Removed: nothing scheduled.
+        p.remove(SourceKey::Legacy(1));
+        assert_eq!(p.next_due(t2), None);
+    }
+
+    #[test]
+    fn next_due_is_none_once_every_source_failed_permanently() {
+        let (p, _sent, log) = poller_with_log();
+        let a = Mock::new(1, &log);
+        *a.link.lock() = vec![Pdec::ERROR_PERM];
+        p.add(a.clone());
+        let t0 = Instant::now();
+        p.tick(t0);
+        assert_eq!(p.next_due(t0), None);
+        // A new source brings the init retry back, immediately.
+        let b = Mock::new(2, &log);
+        p.add(b.clone());
+        assert_eq!(p.next_due(t0), Some(t0));
+        p.tick(t0);
+        assert_eq!(a.links.load(Ordering::SeqCst), 1);
+        assert_eq!(b.links.load(Ordering::SeqCst), 1);
+        assert_eq!(p.next_due(t0), Some(t0 + INIT_INTERVAL));
+        // Removing a linked source while linked also clears the fetch timer.
+        *b.link.lock() = vec![Pdec::OK];
+        *b.fetch.lock() = vec![Some(frame(b"", "", 1.0)); 2];
+        p.tick(t0 + INIT_INTERVAL);
+        assert_eq!(p.linked(), Some(SourceKey::Legacy(2)));
+        p.remove(SourceKey::Legacy(2));
+        assert_eq!(p.next_due(t0), None);
+    }
+
+    #[test]
+    fn ticker_parks_waits_or_ticks_by_deadline() {
+        let now = Instant::now();
+        assert_eq!(ticker_step(None, now), TickerStep::Park);
+        assert_eq!(
+            ticker_step(Some(now + FETCH_INTERVAL), now),
+            TickerStep::Wait(FETCH_INTERVAL)
+        );
+        assert_eq!(ticker_step(Some(now), now), TickerStep::Tick);
+        assert_eq!(
+            ticker_step(Some(now), now + Duration::from_millis(5)),
+            TickerStep::Tick
+        );
     }
 
     #[test]

@@ -112,6 +112,7 @@ private final class AudioTestEvents: MumbleEventHandler, @unchecked Sendable {
     func onUserTextureChanged(sessionId: UInt32) {}
     func onUserCommentChanged(sessionId: UInt32) {}
     func onChannelDescriptionChanged(channelId: UInt32) {}
+    func onLocalTransmissionChanged(transmitting: Bool) {}
 }
 
 final class AudioHardwareRegressionTests: XCTestCase {
