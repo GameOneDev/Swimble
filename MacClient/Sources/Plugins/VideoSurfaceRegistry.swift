@@ -227,7 +227,8 @@ final class VideoFrameRouter: @unchecked Sendable {
     static let shared = VideoFrameRouter()
 
     /// Serial queue that wraps frames and enqueues them to the renderers.
-    let presentQueue = DispatchQueue(label: "com.swimble.plugin-video.present", qos: .userInteractive)
+    let presentQueue = DispatchQueue(label: "com.swimble.plugin-video.present", qos: .userInteractive,
+                                     autoreleaseFrequency: .workItem)
 
     private let lock = NSLock()
     private var sinks: [UInt64: VideoSurfaceSink] = [:]
@@ -515,9 +516,12 @@ enum VideoSampleFactory {
 private func swimbleVideoPresentPixelBuffer(_ ctx: UnsafeMutableRawPointer?, _ surface: UInt64,
                                             _ buffer: UnsafeMutableRawPointer?, _ ptsUs: Int64, _ flags: UInt32) {
     guard let buffer, let sink = VideoFrameRouter.shared.sink(for: surface) else { return }
-    // Borrowed for the call: ARC retains it once stored as `pending`.
-    let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(buffer).takeUnretainedValue()
-    sink.present(pixelBuffer, orientation: VideoOrientation(rotation: 0, mirrored: flags & SwimbleFrameFlags.mirrored != 0))
+    // Plugin threads have no autorelease pool; nothing may pile up per frame.
+    autoreleasepool {
+        // Borrowed for the call: ARC retains it once stored as `pending`.
+        let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(buffer).takeUnretainedValue()
+        sink.present(pixelBuffer, orientation: VideoOrientation(rotation: 0, mirrored: flags & SwimbleFrameFlags.mirrored != 0))
+    }
 }
 
 private func swimbleVideoPresentI420(_ ctx: UnsafeMutableRawPointer?, _ surface: UInt64,
@@ -529,7 +533,9 @@ private func swimbleVideoPresentI420(_ ctx: UnsafeMutableRawPointer?, _ surface:
     let chromaWidth = (w + 1) / 2
     guard Int(strideY) >= w, Int(strideU) >= chromaWidth, Int(strideV) >= chromaWidth else { return }
     guard let sink = VideoFrameRouter.shared.sink(for: surface) else { return }
-    sink.presentI420(y: y, u: u, v: v,
-                     strideY: Int(strideY), strideU: Int(strideU), strideV: Int(strideV),
-                     width: w, height: h, rotation: Int(rotation))
+    autoreleasepool {
+        sink.presentI420(y: y, u: u, v: v,
+                         strideY: Int(strideY), strideU: Int(strideU), strideV: Int(strideV),
+                         width: w, height: h, rotation: Int(rotation))
+    }
 }
