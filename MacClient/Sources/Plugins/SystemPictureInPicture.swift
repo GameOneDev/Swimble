@@ -205,13 +205,15 @@ final class SystemPictureInPictureSession {
     private var started = false
     private var ended = false
 
-    /// Helper panel size in points: the source layer needs a window on
-    /// screen. Not tiny, in case PiP draws the layer at its own size.
-    private static let panelSize = CGSize(width: 160, height: 90)
-    /// Where the helper panel waits once PiP runs: behind every app window and
-    /// the desktop icons, but still on screen and fully opaque (a transparent
-    /// source window makes the PiP window grey).
-    private static let backgroundLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+    /// Longer side of the source layer when PiP starts, in points. On macOS
+    /// the PiP window shows a live copy of the source layer (a CALayerHost) at
+    /// the layer's own size, unscaled, and takes its first size from it; a
+    /// small layer shows as a small picture in a corner of the PiP window. The
+    /// layer then follows the PiP window's size (`syncToPiPWindow`).
+    private static let initialLongSide: CGFloat = 480
+    /// Observes the PiP window's content view resizing.
+    private var pipFrameObserver: NSObjectProtocol?
+    private var loggedPiPTree = false
     /// Once `startPictureInPicture()` was called, how long to wait for AVKit's
     /// didStart / failedToStart before giving up.
     private static let startedTimeout: Duration = .seconds(10)
@@ -232,7 +234,8 @@ final class SystemPictureInPictureSession {
         // The source view attaches to the frame router on init, exactly like
         // an inline surface view.
         let view = VideoSurfaceNSView(surface: surface)
-        view.frame = NSRect(origin: .zero, size: Self.panelSize)
+        let sourceSize = Self.initialSourceSize(aspect: registry.displayAspect(for: surface) ?? 16.0 / 9.0)
+        view.frame = NSRect(origin: .zero, size: sourceSize)
         view.autoresizingMask = [.width, .height]
         // No black square behind the (tiny) helper panel's layer.
         view.layer?.backgroundColor = NSColor.clear.cgColor
@@ -246,7 +249,7 @@ final class SystemPictureInPictureSession {
         sourceView = view
         observeOrientation()
 
-        let panel = SystemPictureInPictureHelperPanel(contentRect: Self.helperFrame(),
+        let panel = SystemPictureInPictureHelperPanel(contentRect: Self.helperFrame(size: sourceSize),
                                                       styleMask: [.borderless, .nonactivatingPanel],
                                                       backing: .buffered,
                                                       defer: false)
@@ -265,7 +268,8 @@ final class SystemPictureInPictureSession {
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         panel.isExcludedFromWindowsMenu = true
         panel.animationBehavior = .none
-        let container = NSView(frame: NSRect(origin: .zero, size: Self.panelSize))
+        let container = NSView(frame: NSRect(origin: .zero, size: sourceSize))
+        container.autoresizingMask = [.width, .height]
         container.addSubview(view)
         panel.contentView = container
         panel.orderFrontRegardless()
@@ -344,6 +348,16 @@ final class SystemPictureInPictureSession {
     private func possibleMayHaveChanged() {
         guard !ended, !startRequested, previousController == nil,
               let controller, controller.isPictureInPicturePossible else { return }
+        // Start only once the source layer shows a frame: starting on an
+        // empty layer gives a blank (or badly laid out) PiP window. The start
+        // timeout still applies while waiting.
+        guard sourceView?.sampleBufferDisplayLayer.sampleBufferRenderer.copyDisplayedPixelBuffer() != nil else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(50))
+                self?.possibleMayHaveChanged()
+            }
+            return
+        }
         startRequested = true
         // From here didStart / failedToStart decide; only a much longer
         // safety timeout remains (a start in flight is never cut short).
@@ -364,12 +378,71 @@ final class SystemPictureInPictureSession {
         sourceView.update(surface: surface, orientation: orientation, fill: false)
     }
 
-    /// The bottom-left corner of the main screen.
-    private static func helperFrame() -> NSRect {
-        // Bottom centre of the screen: usually under the Dock.
+    private static func initialSourceSize(aspect: Double) -> CGSize {
+        let a = CGFloat(aspect.isFinite && aspect > 0 ? aspect : 16.0 / 9.0)
+        return a >= 1
+            ? CGSize(width: initialLongSide, height: (initialLongSide / a).rounded())
+            : CGSize(width: (initialLongSide * a).rounded(), height: initialLongSide)
+    }
+
+    /// Bottom centre of the main screen (usually under the Dock). The panel is
+    /// only on view until PiP starts; then it turns transparent.
+    private static func helperFrame(size: CGSize) -> NSRect {
         let screen = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        return NSRect(x: screen.midX - panelSize.width / 2, y: screen.minY,
-                      width: panelSize.width, height: panelSize.height)
+        return NSRect(x: screen.midX - size.width / 2, y: screen.minY, width: size.width, height: size.height)
+    }
+
+    // MARK: PiP window (macOS 26 workarounds)
+
+    /// The PiP window's content view (AVKit's private `PIPPanel`).
+    private static func pipContentView() -> NSView? {
+        NSApp.windows.first { String(describing: type(of: $0)).contains("PIPPanel") }?.contentView
+    }
+
+    /// macOS 26 draws an empty, opaque `AVPictureInPictureCALayerHostView`
+    /// over the copied source layer, so the PiP window looks grey or black
+    /// (Apple Developer Forums 821582, FB22411168). Hide it; does nothing if
+    /// the private view is not there.
+    private static func hideEmptyOverlay(in view: NSView) {
+        if String(describing: type(of: view)) == "AVPictureInPictureCALayerHostView" { view.isHidden = true }
+        for sub in view.subviews { hideEmptyOverlay(in: sub) }
+    }
+
+    private static func describeTree(_ view: NSView, depth: Int = 0) -> String {
+        var line = String(repeating: "  ", count: depth)
+            + "\(type(of: view)) frame=\(view.frame) hidden=\(view.isHidden)\n"
+        for sub in view.subviews { line += describeTree(sub, depth: depth + 1) }
+        return line
+    }
+
+    /// Fit the source layer to the PiP window (the PiP window shows it 1:1)
+    /// and remove the empty overlay. Runs after start and on every resize.
+    private func syncToPiPWindow() {
+        guard !ended, started, let content = Self.pipContentView() else { return }
+        Self.hideEmptyOverlay(in: content)
+        if !loggedPiPTree {
+            loggedPiPTree = true
+            let hasFrame = sourceView?.sampleBufferDisplayLayer.sampleBufferRenderer.copyDisplayedPixelBuffer() != nil
+            NSLog("Swimble PiP: source shows a frame: %@; PiP window views:\n%@",
+                  hasFrame ? "yes" : "no", Self.describeTree(content) as NSString)
+        }
+        let size = content.bounds.size
+        if size.width > 1, size.height > 1, let panel, panel.frame.size != size {
+            var frame = panel.frame
+            frame.size = size
+            panel.setFrame(frame, display: true)
+            let scale = content.window?.backingScaleFactor ?? 2
+            sourceView?.visibilityOverride = VideoSurfaceVisibilityOverride(width: UInt32(size.width.rounded()),
+                                                                            height: UInt32(size.height.rounded()),
+                                                                            scale: Double(scale))
+        }
+        if pipFrameObserver == nil {
+            content.postsFrameChangedNotifications = true
+            pipFrameObserver = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification,
+                                                                      object: content, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.syncToPiPWindow() }
+            }
+        }
     }
 
     /// End PiP (closing the PiP window), or give up while still starting.
@@ -390,11 +463,16 @@ final class SystemPictureInPictureSession {
         started = true
         timeoutTask?.cancel()
         timeoutTask = nil
-        // Keep the helper panel (and the layer) on screen and opaque, but
-        // behind everything: PiP shows the source layer's picture, so making
-        // its window transparent would leave the PiP window grey.
-        panel?.level = Self.backgroundLevel
-        panel?.orderBack(nil)
+        // The PiP window shows a live copy of the source layer, so its own
+        // window can turn invisible (it must stay open with the layer).
+        panel?.alphaValue = 0
+        // AVKit builds the PiP window's views asynchronously.
+        syncToPiPWindow()
+        for delay in [0.1, 0.3, 0.8, 1.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                MainActor.assumeIsolated { self?.syncToPiPWindow() }
+            }
+        }
         SystemPictureInPicture.shared.sessionDidStart(self)
         let callback = completion
         completion = nil
@@ -443,6 +521,10 @@ final class SystemPictureInPictureSession {
         timeoutTask = nil
         possibleObservation?.invalidate()
         possibleObservation = nil
+        if let pipFrameObserver {
+            NotificationCenter.default.removeObserver(pipFrameObserver)
+            self.pipFrameObserver = nil
+        }
         releasePrevious()
         var stopping: AVPictureInPictureController?
         if let controller {
@@ -456,7 +538,7 @@ final class SystemPictureInPictureSession {
         proxy?.session = nil
         proxy = nil
         // Detach first: clearing the override on an attached view would
-        // report the helper panel's own 16x9 size to the plugin.
+        // report the helper panel's own size to the plugin.
         sourceView?.detach()
         sourceView?.removeFromSuperview()
         sourceView = nil
