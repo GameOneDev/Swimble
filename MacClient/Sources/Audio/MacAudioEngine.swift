@@ -378,12 +378,21 @@ public final class MacAudioEngine: @unchecked Sendable {
         } else {
             updateDuckingConfig(on: engine.inputNode)
         }
+        undoDuckingIfDisabled()
+    }
+
+    /// With ducking turned off, restore other apps' volume that voice
+    /// processing lowered anyway (its minimum is not zero).
+    private func undoDuckingIfDisabled() {
+        guard !isAudioDuckingEnabled, let mode = currentMode, mode.voiceProcessing else { return }
+        let device = mode.splitCapture ? captureUnit.outputDevice : engine.outputNode.auAudioUnit.deviceID
+        OtherAudioDucking.undo(device: device)
     }
 
     private func updateDuckingConfig(on node: AVAudioInputNode) {
         if #available(macOS 14.0, *) {
             var duckConfig = node.voiceProcessingOtherAudioDuckingConfiguration
-            duckConfig.enableAdvancedDucking = true
+            duckConfig.enableAdvancedDucking = isAudioDuckingEnabled
             duckConfig.duckingLevel = isAudioDuckingEnabled ? .default : .min
             node.voiceProcessingOtherAudioDuckingConfiguration = duckConfig
         }
@@ -469,6 +478,7 @@ public final class MacAudioEngine: @unchecked Sendable {
             do {
                 try startGraph(mode)
                 currentMode = mode
+                undoDuckingIfDisabled()
                 fallbackModes = Array(modes.dropFirst(index + 1))
                 describeRunningMode(mode, micStatus: micStatus, wouldRoute: wouldRoute)
                 scheduleWatchdog(micStatus: micStatus, wouldRoute: wouldRoute)

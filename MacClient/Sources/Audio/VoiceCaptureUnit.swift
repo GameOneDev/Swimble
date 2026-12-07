@@ -14,6 +14,32 @@ enum VoiceCaptureError: LocalizedError {
     }
 }
 
+/// Voice processing always ducks other audio on the output device a little,
+/// even at the minimum level, and with advanced ducking whenever it hears
+/// speech (including the user's own while muted). When the user turned
+/// ducking off, undo it the way Chrome and WebRTC do: `AudioDeviceDuck`
+/// with a level of 1.0. The symbol is exported by CoreAudio but not in the
+/// public headers, so it is looked up at runtime.
+enum OtherAudioDucking {
+    private typealias DuckFunction = @convention(c) (AudioObjectID, Float32, UnsafePointer<AudioTimeStamp>?, Float32) -> OSStatus
+    private static let duck: DuckFunction? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "AudioDeviceDuck") else { return nil }
+        return unsafeBitCast(symbol, to: DuckFunction.self)
+    }()
+
+    /// Restore full volume of other audio on `device`, now and again once
+    /// voice processing has settled (it applies ducking as its I/O starts).
+    static func undo(device: AudioDeviceID) {
+        guard device != 0, let duck else { return }
+        _ = duck(device, 1.0, nil, 0.1)
+        for delay in [0.5, 2.0] {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+                _ = duck(device, 1.0, nil, 0.1)
+            }
+        }
+    }
+}
+
 /// Microphone capture through Apple's echo canceller (VoiceProcessingIO)
 /// without routing playback through it.
 ///
@@ -137,11 +163,13 @@ final class VoiceCaptureUnit: @unchecked Sendable {
     }
 
     /// Other audio, Swimble's own stereo playback included, counts as
-    /// "other audio" to VPIO: keep ducking at the minimum unless asked.
+    /// "other audio" to VPIO. With ducking off, advanced (speech-driven)
+    /// ducking is off too and the remaining minimum is undone afterwards
+    /// (see `OtherAudioDucking`).
     func setDucking(duckOthers: Bool) {
         guard let unit else { return }
         var config = AUVoiceIOOtherAudioDuckingConfiguration(
-            mEnableAdvancedDucking: true,
+            mEnableAdvancedDucking: duckOthers,
             mDuckingLevel: duckOthers ? .default : .min
         )
         let status = AudioUnitSetProperty(
