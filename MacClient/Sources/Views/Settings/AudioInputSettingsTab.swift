@@ -40,7 +40,7 @@ public struct AudioInputSettingsTab: View {
                         .frame(maxWidth: .infinity)
                     }
 
-                    if let problem = store.audioEngine?.lastError ?? store.audioEngine?.statusNote {
+                    if let problem = store.macAudioEngine.lastError ?? store.macAudioEngine.statusNote {
                         Label(problem, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)

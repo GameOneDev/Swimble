@@ -126,7 +126,7 @@ public final class HostMirror {
             store.setUserLocallyMuted(sessionId: UInt32(clamping: session), muted: muted)
         case "mic_activation_override":
             guard let active = value?.boolValue else { return }
-            for store in MumbleStore.activeStores { store.audioEngine?.pluginMicActivationOverride = active }
+            for store in MumbleStore.activeStores { (store.audioEngine as? MacAudioEngine)?.pluginMicActivationOverride = active }
         default:
             guard key.hasPrefix("mumble_setting:"), let settingKey = Int32(key.dropFirst("mumble_setting:".count)),
                   let number = value?.doubleValue else { return }
@@ -153,7 +153,7 @@ public final class HostMirror {
     }
 
     private func reconfigureAudio(_ state: SettingsState) {
-        for store in MumbleStore.activeStores { store.audioEngine?.configureFromSettings(state: state) }
+        for store in MumbleStore.activeStores { (store.audioEngine as? MacAudioEngine)?.configureFromSettings(state: state) }
         state.saveToUserDefaults()
         pushSettings()
     }

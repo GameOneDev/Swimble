@@ -22,7 +22,9 @@
 use super::loader::Library;
 use super::positional::PositionalFrame;
 use super::HostError;
-use std::ffi::{c_char, c_int, c_void};
+#[cfg(not(target_os = "ios"))]
+use std::ffi::c_char;
+use std::ffi::{c_int, c_void};
 
 #[cfg(target_os = "ios")]
 use ios_stubs::*;

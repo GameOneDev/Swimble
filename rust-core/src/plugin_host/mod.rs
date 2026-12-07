@@ -684,7 +684,9 @@ pub fn manager() -> &'static PluginManager {
         m.events.set_notifier(|| {
             let _ = plugin_main().post(|| manager().pump_events());
         });
-        // Turns real-time posts (audio threads) into drains.
+        // Turns real-time posts (audio threads) into drains. iOS never loads
+        // plugins, so it skips this 10 ms wakeup (battery).
+        #[cfg(not(target_os = "ios"))]
         let _ = std::thread::Builder::new()
             .name("swimble-plugin-event-tick".into())
             .spawn(|| loop {
