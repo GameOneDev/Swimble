@@ -111,13 +111,13 @@ final class UserContextMenuNSView: NSView {
                 menu.addItem(commentItem)
             }
 
-            if let tex = user.texture, !tex.isEmpty {
+            if user.textureHash != nil {
                 let avatarItem = NSMenuItem(title: "View Full Avatar...", action: #selector(handleAvatar), keyEquivalent: "")
                 avatarItem.target = self
                 menu.addItem(avatarItem)
             }
 
-            if (user.comment != nil && !user.comment!.isEmpty) || (user.texture != nil && !user.texture!.isEmpty) {
+            if (user.comment != nil && !user.comment!.isEmpty) || user.textureHash != nil {
                 menu.addItem(NSMenuItem.separator())
             }
 
@@ -221,7 +221,7 @@ final class UserContextMenuNSView: NSView {
             setAvatarItem.target = self
             menu.addItem(setAvatarItem)
 
-            if let tex = user.texture, !tex.isEmpty {
+            if user.textureHash != nil {
                 let removeAvatarItem = NSMenuItem(title: "Remove Avatar", action: #selector(handleRemoveAvatar), keyEquivalent: "")
                 removeAvatarItem.target = self
                 menu.addItem(removeAvatarItem)

@@ -131,7 +131,9 @@ pub struct UserInfo {
     pub is_talking: bool,
     pub talking_state: TalkingState,
     pub cert_hash: Option<String>,
-    pub texture: Option<Vec<u8>>,
+    /// SHA-1 (lower-case hex) of the user's avatar, `None` without one. The
+    /// bytes are fetched on demand with `MumbleClient::user_texture`.
+    pub texture_hash: Option<String>,
     pub listening_channels: Vec<u32>,
 }
 
@@ -292,6 +294,9 @@ pub trait MumbleEventHandler: Send + Sync {
     fn on_connection_error(&self, kind: ConnectionErrorKind, message: String);
     /// A control command could not be queued for sending (queue full or no connection).
     fn on_command_failed(&self, command: String, reason: String);
+    /// Avatar bytes of `session_id` arrived or were dropped; read them with
+    /// `MumbleClient::user_texture`.
+    fn on_user_texture_changed(&self, session_id: u32);
 }
 
 /// Forwards events only while `generation` still equals the generation this
@@ -380,6 +385,11 @@ impl MumbleEventHandler for GatedHandler {
             self.inner.on_command_failed(c, r)
         }
     }
+    fn on_user_texture_changed(&self, session_id: u32) {
+        if self.live() {
+            self.inner.on_user_texture_changed(session_id)
+        }
+    }
 }
 
 #[derive(uniffi::Record, Clone, Debug, Default)]
@@ -424,6 +434,7 @@ mod gate_tests {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
         fn on_command_failed(&self, _: String, _: String) {}
+        fn on_user_texture_changed(&self, _: u32) {}
     }
 
     #[test]

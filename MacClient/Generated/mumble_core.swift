@@ -849,6 +849,14 @@ public protocol MumbleClientProtocol: AnyObject, Sendable {
 
     func unloadPositionalPlugin()
 
+    /**
+     * Avatar bytes of `session_id`. When they are not cached yet but the
+     * user has an avatar, requests them once from the server (`RequestBlob`)
+     * and returns `None`; `on_user_texture_changed` fires when they arrive.
+     * Like Mumble, avatars are only fetched for users actually shown.
+     */
+    func userTexture(sessionId: UInt32)  -> Data?
+
 }
 open class MumbleClient: MumbleClientProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -1621,6 +1629,22 @@ open func unloadPositionalPlugin()  {try! rustCall() {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+
+    /**
+     * Avatar bytes of `session_id`. When they are not cached yet but the
+     * user has an avatar, requests them once from the server (`RequestBlob`)
+     * and returns `None`; `on_user_texture_changed` fires when they arrive.
+     * Like Mumble, avatars are only fetched for users actually shown.
+     */
+open func userTexture(sessionId: UInt32) -> Data?  {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_mumble_core_fn_method_mumbleclient_user_texture(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(sessionId),uniffiCallStatus
+    )
+})
 }
 
 
@@ -5439,12 +5463,20 @@ public struct UserInfo: Equatable, Hashable {
     public var isTalking: Bool
     public var talkingState: TalkingState
     public var certHash: String?
-    public var texture: Data?
+    /**
+     * SHA-1 (lower-case hex) of the user's avatar, `None` without one. The
+     * bytes are fetched on demand with `MumbleClient::user_texture`.
+     */
+    public var textureHash: String?
     public var listeningChannels: [UInt32]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sessionId: UInt32, channelId: UInt32, name: String, isMuted: Bool, isSuppressed: Bool, isDeafened: Bool, isSelfMuted: Bool, isSelfDeafened: Bool, isPrioritySpeaker: Bool, isRecording: Bool, comment: String?, userId: UInt32?, isTalking: Bool, talkingState: TalkingState, certHash: String?, texture: Data?, listeningChannels: [UInt32]) {
+    public init(sessionId: UInt32, channelId: UInt32, name: String, isMuted: Bool, isSuppressed: Bool, isDeafened: Bool, isSelfMuted: Bool, isSelfDeafened: Bool, isPrioritySpeaker: Bool, isRecording: Bool, comment: String?, userId: UInt32?, isTalking: Bool, talkingState: TalkingState, certHash: String?,
+        /**
+         * SHA-1 (lower-case hex) of the user's avatar, `None` without one. The
+         * bytes are fetched on demand with `MumbleClient::user_texture`.
+         */textureHash: String?, listeningChannels: [UInt32]) {
         self.sessionId = sessionId
         self.channelId = channelId
         self.name = name
@@ -5460,7 +5492,7 @@ public struct UserInfo: Equatable, Hashable {
         self.isTalking = isTalking
         self.talkingState = talkingState
         self.certHash = certHash
-        self.texture = texture
+        self.textureHash = textureHash
         self.listeningChannels = listeningChannels
     }
 
@@ -5495,7 +5527,7 @@ public struct FfiConverterTypeUserInfo: FfiConverterRustBuffer {
                 isTalking: FfiConverterBool.read(from: &buf),
                 talkingState: FfiConverterTypeTalkingState.read(from: &buf),
                 certHash: FfiConverterOptionString.read(from: &buf),
-                texture: FfiConverterOptionData.read(from: &buf),
+                textureHash: FfiConverterOptionString.read(from: &buf),
                 listeningChannels: FfiConverterSequenceUInt32.read(from: &buf)
         )
     }
@@ -5516,7 +5548,7 @@ public struct FfiConverterTypeUserInfo: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isTalking, into: &buf)
         FfiConverterTypeTalkingState.write(value.talkingState, into: &buf)
         FfiConverterOptionString.write(value.certHash, into: &buf)
-        FfiConverterOptionData.write(value.texture, into: &buf)
+        FfiConverterOptionString.write(value.textureHash, into: &buf)
         FfiConverterSequenceUInt32.write(value.listeningChannels, into: &buf)
     }
 }
@@ -6466,6 +6498,12 @@ public protocol MumbleEventHandler: AnyObject, Sendable {
      */
     func onCommandFailed(command: String, reason: String)
 
+    /**
+     * Avatar bytes of `session_id` arrived or were dropped; read them with
+     * `MumbleClient::user_texture`.
+     */
+    func onUserTextureChanged(sessionId: UInt32)
+
 }
 
 
@@ -6828,6 +6866,30 @@ fileprivate struct UniffiCallbackInterfaceMumbleEventHandler {
                 return uniffiObj.onCommandFailed(
                      command: try FfiConverterString.lift(command),
                      reason: try FfiConverterString.lift(reason)
+                )
+            }
+
+
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onUserTextureChanged: { (
+            uniffiHandle: UInt64,
+            sessionId: UInt32,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceMumbleEventHandler.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onUserTextureChanged(
+                     sessionId: try FfiConverterUInt32.lift(sessionId)
                 )
             }
 
@@ -7749,6 +7811,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_mumble_core_checksum_method_mumbleclient_unload_positional_plugin() != 1374) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_mumble_core_checksum_method_mumbleclient_user_texture() != 31089) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_mumble_core_checksum_method_pluginmanagerffi_bind_to_connection() != 39726) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7999,6 +8064,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_mumble_core_checksum_method_mumbleeventhandler_on_command_failed() != 8737) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_mumble_core_checksum_method_mumbleeventhandler_on_user_texture_changed() != 31940) {
         return InitializationResult.apiChecksumMismatch
     }
 

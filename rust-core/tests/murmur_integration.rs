@@ -15,6 +15,7 @@ struct TestHandlerInner {
     channels: Vec<ChannelInfo>,
     users: Vec<UserInfo>,
     chat_messages: Vec<ChatMessage>,
+    textures_changed: Vec<u32>,
 }
 
 struct TestHandler {
@@ -120,6 +121,9 @@ impl MumbleEventHandler for TestHandler {
 
     fn on_command_failed(&self, command: String, reason: String) {
         println!("TestHandler: command failed {command}: {reason}");
+    }
+    fn on_user_texture_changed(&self, session_id: u32) {
+        self.inner.lock().unwrap().textures_changed.push(session_id);
     }
 }
 
@@ -1105,4 +1109,99 @@ async fn live_server_forbidding_recording_is_honoured() {
     let dir = tempfile::tempdir().unwrap();
     assert!(!client.start_recording(dir.path().join("x.wav").to_string_lossy().into()));
     client.disconnect();
+}
+
+/// Avatars are fetched on demand (like Mumble): a peer's avatar shows up as a
+/// hash, `user_texture` requests the bytes once, and their arrival is reported
+/// without a full user-list update or another "changed avatar" line.
+#[tokio::test]
+async fn avatar_bytes_are_fetched_on_demand() {
+    let failure = Arc::new(Mutex::new(None));
+    assert!(mumble_core::connection::connect_tls(
+        "127.0.0.1",
+        64738,
+        None,
+        None,
+        "127.0.0.1",
+        64738,
+        None,
+        Arc::clone(&failure)
+    )
+    .await
+    .is_err());
+    let pin = failure.lock().unwrap().take().unwrap().fingerprint;
+    let mut clients = Vec::new();
+    let mut inners = Vec::new();
+    let tag = std::process::id();
+    let names = [
+        format!("SwimbleAvatarA{tag}"),
+        format!("SwimbleAvatarB{tag}"),
+    ];
+    for name in &names {
+        let connected = Arc::new(Notify::new());
+        let handler = TestHandler::new(
+            Arc::clone(&connected),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        inners.push(Arc::clone(&handler.inner));
+        let client = MumbleClient::new(Box::new(handler));
+        let identity = generate_client_identity(name.clone());
+        client.connect(
+            "127.0.0.1".into(),
+            64738,
+            name.clone(),
+            None,
+            Some(identity.cert_pem),
+            Some(identity.key_pem),
+            Some(pin.clone()),
+        );
+        tokio::time::timeout(Duration::from_secs(5), connected.notified())
+            .await
+            .unwrap();
+        clients.push(client);
+    }
+    let (owner, viewer) = (&clients[0], &clients[1]);
+    let seen = Arc::clone(&inners[1]);
+    let owner_session = || {
+        seen.lock()
+            .unwrap()
+            .users
+            .iter()
+            .find(|u| u.name == names[0])
+            .map(|u| (u.session_id, u.texture_hash.clone()))
+    };
+    wait_for(|| owner_session().is_some()).await;
+    let (session, hash) = owner_session().unwrap();
+    assert!(hash.is_none());
+
+    // Large enough that Murmur announces it by hash only.
+    let avatar: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+    owner.set_avatar(avatar.clone());
+    wait_for(|| owner_session().is_some_and(|(_, h)| h.is_some())).await;
+    let changed_lines = || {
+        seen.lock()
+            .unwrap()
+            .chat_messages
+            .iter()
+            .filter(|m| m.html_body.contains("changed avatar"))
+            .count()
+    };
+    wait_for(|| changed_lines() == 1).await;
+
+    // Not fetched until asked for.
+    assert!(seen.lock().unwrap().textures_changed.is_empty());
+    assert_eq!(viewer.user_texture(session), None);
+    wait_for(|| seen.lock().unwrap().textures_changed.contains(&session)).await;
+    assert_eq!(viewer.user_texture(session), Some(avatar.clone()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(changed_lines(), 1, "a blob reply is not an avatar change");
+
+    // Removal clears the hash and the cached bytes.
+    owner.remove_avatar();
+    wait_for(|| owner_session().is_some_and(|(_, h)| h.is_none())).await;
+    assert_eq!(viewer.user_texture(session), None);
+    for client in clients {
+        client.disconnect();
+    }
 }

@@ -27,6 +27,7 @@ private final class StoreEventHandler: MumbleEventHandler, @unchecked Sendable {
     func onUserStatsReceived(stats: UserStatsInfo) { store?.onUserStatsReceived(stats: stats) }
     func onConnectionError(kind: ConnectionErrorKind, message: String) { store?.onConnectionError(kind: kind, message: message) }
     func onCommandFailed(command: String, reason: String) { store?.onCommandFailed(command: command, reason: reason) }
+    func onUserTextureChanged(sessionId: UInt32) { store?.onUserTextureChanged(sessionId: sessionId) }
 }
 
 /// Identifies the current connection attempt/session. Callbacks capture the value
@@ -124,6 +125,47 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         if listening != myListeningChannels { myListeningChannels = listening }
     }
     public var pendingTargetChannelPath: [String]? = nil
+
+    // Avatars: like Mumble, only fetched for users actually shown (`avatarData(for:)`).
+    /// Fetched avatar bytes by session; observed, so a row updates when its avatar arrives.
+    private var avatarBytes: [UInt32: Data] = [:]
+    /// The texture hash each entry in `avatarBytes` belongs to.
+    @ObservationIgnored private var avatarHashes: [UInt32: String] = [:]
+    /// Sessions with a fetch scheduled for after the current view update.
+    @ObservationIgnored private var avatarLoadsScheduled: Set<UInt32> = []
+
+    /// The avatar bytes of `user`, or `nil` while they are not here yet: the first call
+    /// asks the server for them, and views reading this update when they arrive.
+    public func avatarData(for user: UserInfo) -> Data? {
+        let session = user.sessionId
+        let cached = avatarBytes[session]
+        guard let hash = user.textureHash else { return nil }
+        if let cached, avatarHashes[session] == hash { return cached }
+        // Not from inside a view update: load right after it.
+        if avatarLoadsScheduled.insert(session).inserted {
+            Task { @MainActor [weak self] in self?.loadAvatar(session: session) }
+        }
+        return nil
+    }
+
+    /// Read the cached bytes from Rust (which sends a `RequestBlob` once if needed;
+    /// `onUserTextureChanged` brings us back when they arrive).
+    private func loadAvatar(session: UInt32) {
+        avatarLoadsScheduled.remove(session)
+        guard let client, let hash = users.first(where: { $0.sessionId == session })?.textureHash else {
+            dropAvatar(session: session)
+            return
+        }
+        if let data = client.userTexture(sessionId: session) {
+            avatarHashes[session] = hash
+            if avatarBytes[session] != data { avatarBytes[session] = data }
+        }
+    }
+
+    private func dropAvatar(session: UInt32) {
+        avatarHashes[session] = nil
+        if avatarBytes[session] != nil { avatarBytes[session] = nil }
+    }
 
     // Chat Activity Stream
     public var chatMessages: [ChatMessage] = [] {
@@ -445,6 +487,9 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
     /// Numeric session/channel IDs only mean something inside one connection, so every
     /// map keyed by them is dropped at a session boundary (a new server reuses the IDs).
     private func resetSessionScopedState() {
+        avatarBytes.removeAll()
+        avatarHashes.removeAll()
+        avatarLoadsScheduled.removeAll()
         userVolumes.removeAll()
         userLocalMutes.removeAll()
         ignoredTextMessageUsers.removeAll()
@@ -1725,21 +1770,8 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
                 self.client.setRecordingState(recording: false)
                 self.logSystemMessage("Recording stopped: the server no longer allows recording." + (saved.map { " Saved \($0.lastPathComponent)." } ?? ""))
             }
-            let trimmed = info.welcomeText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                let alreadyHasWelcome = self.chatMessages.contains { $0.senderSession == 0 && $0.senderName == "Server" && $0.htmlBody.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }
-                if !alreadyHasWelcome {
-                    let welcomeMsg = ChatMessage(
-                        senderSession: 0,
-                        senderName: "Server",
-                        channelId: nil,
-                        recipientSession: nil,
-                        htmlBody: trimmed,
-                        timestamp: UInt64(Date().timeIntervalSince1970 * 1000)
-                    )
-                    self.chatMessages.append(welcomeMsg)
-                }
-            }
+            // The welcome text itself arrives as a "Server" chat message from Rust (at
+            // ServerSync and when ServerConfig changes it); appending it here too showed it twice.
         }
     }
 
@@ -1765,6 +1797,14 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
             guard let self = self, epoch == self.connectionEpoch.value else { return }
             // The reason is also logged once by the status handler (via disconnectReason()).
             self.lastConnectionError = message
+        }
+    }
+
+    nonisolated public func onUserTextureChanged(sessionId: UInt32) {
+        let epoch = connectionEpoch.value
+        Task { @MainActor [weak self] in
+            guard let self = self, epoch == self.connectionEpoch.value else { return }
+            self.loadAvatar(session: sessionId)
         }
     }
 

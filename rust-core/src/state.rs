@@ -19,6 +19,21 @@ pub struct UserBlobs {
     pub texture_hash: Option<String>,
     /// The avatar content matching the current state is known.
     pub texture_fetched: bool,
+    /// Avatar bytes, once known. Kept here (not in [`UserInfo`]) so user
+    /// lists crossing to Swift stay small; fetched on demand like Mumble
+    /// does (see `MumbleClient::user_texture`).
+    pub texture: Option<Arc<[u8]>>,
+    /// A `RequestBlob` for the current avatar hash was sent.
+    pub texture_requested: bool,
+}
+
+/// What [`ClientState::update_user`] changed about a user's avatar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AvatarUpdate {
+    /// The announced avatar (its hash) changed or was removed.
+    pub changed: bool,
+    /// Avatar bytes arrived (inline or as a blob reply) or were dropped.
+    pub bytes_changed: bool,
 }
 
 /// Blob bookkeeping for one channel description.
@@ -267,7 +282,7 @@ impl ClientState {
         self.channels.remove(&channel_id)
     }
 
-    pub fn update_user(&mut self, state: proto::UserState) {
+    pub fn update_user(&mut self, state: proto::UserState) -> AvatarUpdate {
         let session = state.session.unwrap_or(0);
         let entry = self.users.entry(session).or_insert_with(|| UserInfo {
             session_id: session,
@@ -285,7 +300,7 @@ impl ClientState {
             is_talking: false,
             talking_state: TalkingState::Passive,
             cert_hash: None,
-            texture: None,
+            texture_hash: None,
             listening_channels: Vec::new(),
         });
 
@@ -334,6 +349,8 @@ impl ClientState {
                 blobs.comment_hash = None;
             }
         }
+        let mut avatar = AvatarUpdate::default();
+        let old_texture_hash = blobs.texture_hash.clone();
         if let Some(hash) = state.texture_hash.as_deref() {
             if hash.is_empty() {
                 blobs.texture_hash = None;
@@ -349,6 +366,24 @@ impl ClientState {
             blobs.texture_fetched = true;
             if texture.is_empty() {
                 blobs.texture_hash = None;
+            } else {
+                // Murmur's texture hash is the SHA-1 of the bytes.
+                use sha1::Digest;
+                blobs.texture_hash = Some(hex_lower(&sha1::Sha1::digest(texture)));
+            }
+        }
+        if blobs.texture_hash != old_texture_hash {
+            avatar.changed = true;
+            blobs.texture_requested = false;
+            if blobs.texture.take().is_some() {
+                avatar.bytes_changed = true;
+            }
+        }
+        if let Some(texture) = state.texture {
+            blobs.texture_requested = false;
+            if !texture.is_empty() {
+                blobs.texture = Some(Arc::from(texture));
+                avatar.bytes_changed = true;
             }
         }
         if let Some(comment) = state.comment {
@@ -372,13 +407,15 @@ impl ClientState {
         if let Some(hash) = state.hash {
             entry.cert_hash = Some(hash);
         }
-        if let Some(texture) = state.texture {
-            if texture.is_empty() {
-                entry.texture = None;
-            } else {
-                entry.texture = Some(texture);
-            }
-        }
+        entry.texture_hash = blobs.texture_hash.clone();
+        avatar
+    }
+
+    /// Cached avatar bytes of `session`, if they were received.
+    pub fn user_texture(&self, session: u32) -> Option<Arc<[u8]>> {
+        self.user_blobs
+            .get(&session)
+            .and_then(|b| b.texture.clone())
     }
 
     pub fn remove_user(&mut self, session: u32) -> Option<UserInfo> {
@@ -434,8 +471,7 @@ impl ClientState {
                     priority: u.is_priority_speaker,
                     recording: u.is_recording,
                     talking: talking_to_mumble(u.talking_state),
-                    texture_known: u.texture.is_some()
-                        || blobs.is_some_and(|b| b.texture_hash.is_some()),
+                    texture_known: u.texture_hash.is_some(),
                     texture_hash: blobs.and_then(|b| b.texture_hash.clone()),
                     comment_hash: blobs.and_then(|b| b.comment_hash.clone()),
                     listening: u.listening_channels.iter().map(|c| *c as i32).collect(),
@@ -661,6 +697,107 @@ mod plugin_host_state_tests {
         // Removal forgets the flags.
         st.remove_user(1);
         assert!(!st.user_blobs.contains_key(&1));
+    }
+
+    #[test]
+    fn avatar_bytes_are_cached_by_hash_and_fetched_on_demand() {
+        use sha1::Digest;
+        let bytes = vec![1u8, 2, 3];
+        let hash = sha1::Sha1::digest(&bytes).to_vec();
+        let mut st = ClientState::new();
+
+        // Announced by hash only: known avatar, no bytes yet.
+        let up = st.update_user(proto::UserState {
+            texture_hash: Some(hash.clone()),
+            ..user_state(2)
+        });
+        assert_eq!(
+            up,
+            AvatarUpdate {
+                changed: true,
+                bytes_changed: false
+            }
+        );
+        assert_eq!(
+            st.users[&2].texture_hash.as_deref(),
+            Some(hex_lower(&hash).as_str())
+        );
+        assert!(st.user_texture(2).is_none());
+
+        // Blob reply: bytes cached, the avatar itself did not change.
+        st.user_blobs.get_mut(&2).unwrap().texture_requested = true;
+        let up = st.update_user(proto::UserState {
+            texture: Some(bytes.clone()),
+            ..user_state(2)
+        });
+        assert_eq!(
+            up,
+            AvatarUpdate {
+                changed: false,
+                bytes_changed: true
+            }
+        );
+        assert_eq!(st.user_texture(2).as_deref(), Some(&bytes[..]));
+        assert!(!st.user_blobs[&2].texture_requested);
+        assert_eq!(
+            st.users[&2].texture_hash.as_deref(),
+            Some(hex_lower(&hash).as_str())
+        );
+
+        // Re-announcing the same hash keeps the bytes.
+        let up = st.update_user(proto::UserState {
+            texture_hash: Some(hash.clone()),
+            ..user_state(2)
+        });
+        assert_eq!(up, AvatarUpdate::default());
+        assert!(st.user_texture(2).is_some());
+
+        // A new avatar drops the stale bytes.
+        let up = st.update_user(proto::UserState {
+            texture_hash: Some(vec![0xab]),
+            ..user_state(2)
+        });
+        assert_eq!(
+            up,
+            AvatarUpdate {
+                changed: true,
+                bytes_changed: true
+            }
+        );
+        assert!(st.user_texture(2).is_none());
+        assert_eq!(st.users[&2].texture_hash.as_deref(), Some("ab"));
+
+        // Inline bytes without a hash get their SHA-1 as the hash.
+        let up = st.update_user(proto::UserState {
+            texture: Some(bytes.clone()),
+            ..user_state(2)
+        });
+        assert_eq!(
+            up,
+            AvatarUpdate {
+                changed: true,
+                bytes_changed: true
+            }
+        );
+        assert_eq!(
+            st.users[&2].texture_hash.as_deref(),
+            Some(hex_lower(&hash).as_str())
+        );
+
+        // Removal clears hash and bytes.
+        let up = st.update_user(proto::UserState {
+            texture: Some(vec![]),
+            ..user_state(2)
+        });
+        assert_eq!(
+            up,
+            AvatarUpdate {
+                changed: true,
+                bytes_changed: true
+            }
+        );
+        assert!(st.users[&2].texture_hash.is_none());
+        assert!(st.user_texture(2).is_none());
     }
 
     #[test]

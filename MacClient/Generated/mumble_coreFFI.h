@@ -341,6 +341,13 @@ typedef void (*UniffiCallbackInterfaceMumbleEventHandlerMethod13)(uint64_t, Rust
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MUMBLE_EVENT_HANDLER_METHOD14
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MUMBLE_EVENT_HANDLER_METHOD14
+typedef void (*UniffiCallbackInterfaceMumbleEventHandlerMethod14)(uint64_t, uint32_t, void* _Nonnull,
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_PLUGIN_UI_DELEGATE_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_PLUGIN_UI_DELEGATE_METHOD0
 typedef void (*UniffiCallbackInterfacePluginUiDelegateMethod0)(uint64_t, void* _Nonnull,
@@ -542,6 +549,7 @@ typedef struct UniffiVTableCallbackInterfaceMumbleEventHandler {
     UniffiCallbackInterfaceMumbleEventHandlerMethod11 _Nonnull onUserStatsReceived;
     UniffiCallbackInterfaceMumbleEventHandlerMethod12 _Nonnull onConnectionError;
     UniffiCallbackInterfaceMumbleEventHandlerMethod13 _Nonnull onCommandFailed;
+    UniffiCallbackInterfaceMumbleEventHandlerMethod14 _Nonnull onUserTextureChanged;
 } UniffiVTableCallbackInterfaceMumbleEventHandler;
 
 #endif
@@ -952,6 +960,11 @@ void uniffi_mumble_core_fn_method_mumbleclient_stop_recording(uint64_t ptr, Rust
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_UNLOAD_POSITIONAL_PLUGIN
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_UNLOAD_POSITIONAL_PLUGIN
 void uniffi_mumble_core_fn_method_mumbleclient_unload_positional_plugin(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_USER_TEXTURE
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_METHOD_MUMBLECLIENT_USER_TEXTURE
+RustBuffer uniffi_mumble_core_fn_method_mumbleclient_user_texture(uint64_t ptr, uint32_t session_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_FN_CLONE_PLUGINMANAGERFFI
@@ -2112,6 +2125,12 @@ uint16_t uniffi_mumble_core_checksum_method_mumbleclient_unload_positional_plugi
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_USER_TEXTURE
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLECLIENT_USER_TEXTURE
+uint16_t uniffi_mumble_core_checksum_method_mumbleclient_user_texture(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_PLUGINMANAGERFFI_BIND_TO_CONNECTION
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_PLUGINMANAGERFFI_BIND_TO_CONNECTION
 uint16_t uniffi_mumble_core_checksum_method_pluginmanagerffi_bind_to_connection(void
@@ -2613,6 +2632,12 @@ uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_connection_err
 #ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_COMMAND_FAILED
 #define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_COMMAND_FAILED
 uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_command_failed(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_USER_TEXTURE_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_MUMBLE_CORE_CHECKSUM_METHOD_MUMBLEEVENTHANDLER_ON_USER_TEXTURE_CHANGED
+uint16_t uniffi_mumble_core_checksum_method_mumbleeventhandler_on_user_texture_changed(void
 
 );
 #endif

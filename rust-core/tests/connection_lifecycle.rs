@@ -77,6 +77,7 @@ impl MumbleEventHandler for Recorder {
     fn on_command_failed(&self, c: String, r: String) {
         self.push(Ev::CommandFailed(c, r));
     }
+    fn on_user_texture_changed(&self, _: u32) {}
 }
 
 async fn eventually(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {

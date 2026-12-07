@@ -52,9 +52,10 @@ public struct UserRowView: View {
         return user.talkingState
     }
 
+    /// Fetched on demand (the first read asks the server); the row updates when it arrives.
     private var avatarImage: NSImage? {
-        guard let tex = user.texture, !tex.isEmpty else { return nil }
-        return AvatarImageCache.image(for: tex)
+        guard let hash = user.textureHash, let data = store.avatarData(for: user) else { return nil }
+        return AvatarImageCache.image(hash: hash, data: data)
     }
 
     @ViewBuilder
@@ -488,13 +489,13 @@ public struct UserRowView: View {
     }
 }
 
-/// Decoded user avatars keyed by their texture bytes, so row re-renders don't
+/// Decoded user avatars keyed by their texture hash, so row re-renders don't
 /// decode the image again.
 private enum AvatarImageCache {
-    nonisolated(unsafe) static let cache = NSCache<NSData, NSImage>()
+    nonisolated(unsafe) static let cache = NSCache<NSString, NSImage>()
 
-    static func image(for data: Data) -> NSImage? {
-        let key = data as NSData
+    static func image(hash: String, data: Data) -> NSImage? {
+        let key = hash as NSString
         if let cached = cache.object(forKey: key) { return cached }
         guard let image = NSImage(data: data) else { return nil }
         cache.setObject(image, forKey: key)

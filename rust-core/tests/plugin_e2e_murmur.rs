@@ -59,6 +59,7 @@ impl MumbleEventHandler for Handler {
     fn on_command_failed(&self, command: String, reason: String) {
         println!("command failed {command}: {reason}");
     }
+    fn on_user_texture_changed(&self, _: u32) {}
 }
 
 async fn murmur_reachable() -> bool {
@@ -136,6 +137,7 @@ async fn connect(name: &str, fingerprint: &str) -> (Arc<MumbleClient>, Arc<Handl
         fn on_command_failed(&self, c: String, r: String) {
             self.0.on_command_failed(c, r)
         }
+        fn on_user_texture_changed(&self, _: u32) {}
     }
     let handler = Arc::new(Handler::default());
     let client = MumbleClient::new(Box::new(Fwd(Arc::clone(&handler))));

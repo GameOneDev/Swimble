@@ -894,12 +894,13 @@ impl MumbleClient {
                             }
                             TYPE_USER_STATE => {
                                 if let Ok(ustate) = proto::UserState::decode(&packet.payload[..]) {
-                                    // If comment or texture was not sent inline but hash was provided, request the full blob
+                                    // If a comment was not sent inline but its hash was, request the full blob
                                     // (decided up front so `ustate` can be moved into the state below).
+                                    // Avatars are not fetched here: like Mumble, only when shown
+                                    // (`MumbleClient::user_texture`).
                                     let wants_blob = |inline: bool, hash: &Option<Vec<u8>>| !inline && hash.as_ref().is_some_and(|h| !h.is_empty());
                                     let req_comments: Vec<u32> = ustate.session.filter(|_| wants_blob(ustate.comment.is_some(), &ustate.comment_hash)).into_iter().collect();
-                                    let req_textures: Vec<u32> = ustate.session.filter(|_| wants_blob(ustate.texture.is_some(), &ustate.texture_hash)).into_iter().collect();
-                                    let (user_event_msg, users, host_events) = {
+                                    let (user_event_msg, users, host_events, texture_arrived) = {
                                         let mut state = state_arc.write().unwrap();
                                         let my_session = state.my_session;
                                         let session = ustate.session.unwrap_or(0);
@@ -909,19 +910,12 @@ impl MumbleClient {
                                             let replaced = |old: Option<&[u8]>, new: Option<&[u8]>| {
                                                 new.is_some_and(|n| old != Some(n).filter(|n| !n.is_empty()))
                                             };
+                                            // The avatar part is filled in after the update.
                                             let blob_changes = (
                                                 replaced(u.comment.as_deref().map(str::as_bytes), ustate.comment.as_deref().map(str::as_bytes)),
-                                                replaced(u.texture.as_deref(), ustate.texture.as_deref()),
+                                                false,
                                             );
-                                            let light = UserInfo {
-                                                name: u.name.clone(),
-                                                comment: None,
-                                                cert_hash: u.cert_hash.clone(),
-                                                texture: None,
-                                                listening_channels: u.listening_channels.clone(),
-                                                ..*u
-                                            };
-                                            (light, blob_changes)
+                                            (light_user(u), blob_changes)
                                         });
                                         let prev_user = prev.as_ref().map(|(u, _)| u);
                                         let prev_blobs = if crate::plugin_host::has_plugins() {
@@ -1023,14 +1017,6 @@ impl MumbleClient {
                                                     }
                                                 }
 
-                                                // Avatar
-                                                if msg.is_none() && (ustate.texture.is_some() || ustate.texture_hash.is_some()) {
-                                                    if Some(session) == my_session {
-                                                        msg = Some("You changed avatar.".to_string());
-                                                    } else {
-                                                        msg = Some(format!("{} changed avatar.", target_name));
-                                                    }
-                                                }
                                             } else if !target_name.is_empty() {
                                                 // New user connected
                                                 if Some(session) != my_session {
@@ -1039,7 +1025,23 @@ impl MumbleClient {
                                             }
                                         }
 
-                                        state.update_user(ustate);
+                                        let avatar = state.update_user(ustate);
+                                        // Avatar: only a new or removed avatar counts, not the
+                                        // bytes of a known one arriving after `RequestBlob`.
+                                        if msg.is_none() && is_synced && prev.is_some() && avatar.changed {
+                                            if Some(session) == my_session {
+                                                msg = Some("You changed avatar.".to_string());
+                                            } else {
+                                                msg = Some(format!("{} changed avatar.", target_name));
+                                            }
+                                        }
+                                        let prev = prev.map(|(u, (comment, _))| (u, (comment, avatar.changed)));
+                                        // Skip the full list when nothing in it changed (e.g. an
+                                        // avatar blob reply, which only fills the byte cache).
+                                        let user_changed = match (&prev, state.users.get(&session)) {
+                                            (Some((old, (comment_changed, _))), Some(now)) => *comment_changed || *old != light_user(now),
+                                            _ => true,
+                                        };
                                         let host_events = match (hc_task.id().filter(|_| crate::plugin_host::has_plugins()), state.users.get(&session)) {
                                             (Some(conn), Some(now_user)) => {
                                                 let blobs = state.user_blobs.get(&session).cloned().unwrap_or_default();
@@ -1048,7 +1050,8 @@ impl MumbleClient {
                                             }
                                             _ => Vec::new(),
                                         };
-                                        (msg, is_synced.then(|| state.users_list()), host_events)
+                                        let users = (is_synced && user_changed).then(|| state.users_list());
+                                        (msg, users, host_events, (is_synced && avatar.bytes_changed).then_some(session))
                                     };
                                     hc_task.refresh_if_synced();
                                     hc_task.post_all(host_events);
@@ -1071,10 +1074,13 @@ impl MumbleClient {
                                     if let Some(users) = users {
                                         handler_arc.on_users_updated(users);
                                     }
+                                    if let Some(session) = texture_arrived {
+                                        handler_arc.on_user_texture_changed(session);
+                                    }
 
-                                    if !req_comments.is_empty() || !req_textures.is_empty() {
+                                    if !req_comments.is_empty() {
                                         let req = proto::RequestBlob {
-                                            session_texture: req_textures,
+                                            session_texture: vec![],
                                             session_comment: req_comments,
                                             channel_description: vec![],
                                         };
@@ -2433,6 +2439,34 @@ impl MumbleClient {
         self.send_proto(TYPE_REQUEST_BLOB, &req);
     }
 
+    /// Avatar bytes of `session_id`. When they are not cached yet but the
+    /// user has an avatar, requests them once from the server (`RequestBlob`)
+    /// and returns `None`; `on_user_texture_changed` fires when they arrive.
+    /// Like Mumble, avatars are only fetched for users actually shown.
+    pub fn user_texture(&self, session_id: u32) -> Option<Vec<u8>> {
+        {
+            let state = self.state.read().unwrap();
+            let blobs = state.user_blobs.get(&session_id)?;
+            if let Some(texture) = &blobs.texture {
+                return Some(texture.to_vec());
+            }
+            if blobs.texture_hash.is_none() || blobs.texture_requested {
+                return None;
+            }
+        }
+        {
+            let mut state = self.state.write().unwrap();
+            let blobs = state.user_blobs.get_mut(&session_id)?;
+            if blobs.texture.is_some() || blobs.texture_hash.is_none() || blobs.texture_requested {
+                // Raced with another caller or a reply; read again next time.
+                return blobs.texture.as_ref().map(|t| t.to_vec());
+            }
+            blobs.texture_requested = true;
+        }
+        self.request_blob(vec![session_id], vec![], vec![]);
+        None
+    }
+
     pub fn remove_avatar(&self) {
         if let Some(session) = self.state.read().unwrap().my_session {
             let ustate = proto::UserState {
@@ -3018,7 +3052,10 @@ pub(crate) fn user_state_events(
     new: (&UserInfo, &UserBlobs),
 ) -> Vec<HostEvent> {
     let prev = prev.map(|(old, old_blobs)| {
-        let changes = (old.comment != new.0.comment, old.texture != new.0.texture);
+        let changes = (
+            old.comment != new.0.comment,
+            old.texture_hash != new.0.texture_hash,
+        );
         (old, old_blobs, changes)
     });
     user_state_events_light(conn, prev, new)
@@ -3027,6 +3064,18 @@ pub(crate) fn user_state_events(
 /// [`user_state_events`] with the comment and texture comparisons done by
 /// the caller (`(comment_changed, texture_changed)`), so `prev` need not
 /// carry those bytes.
+/// `u` without its comment, for cheap before/after comparisons.
+fn light_user(u: &UserInfo) -> UserInfo {
+    UserInfo {
+        name: u.name.clone(),
+        comment: None,
+        cert_hash: u.cert_hash.clone(),
+        texture_hash: u.texture_hash.clone(),
+        listening_channels: u.listening_channels.clone(),
+        ..*u
+    }
+}
+
 pub(crate) fn user_state_events_light(
     conn: ConnId,
     prev: Option<(&UserInfo, &UserBlobs, (bool, bool))>,
@@ -3958,7 +4007,7 @@ mod plugin_host_tests {
             is_talking: false,
             talking_state: TalkingState::Passive,
             cert_hash: None,
-            texture: None,
+            texture_hash: None,
             listening_channels: vec![],
         }
     }
