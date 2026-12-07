@@ -206,8 +206,12 @@ final class SystemPictureInPictureSession {
     private var ended = false
 
     /// Helper panel size in points: the source layer needs a window on
-    /// screen, but nobody needs to see it.
-    private static let panelSize = CGSize(width: 16, height: 9)
+    /// screen. Not tiny, in case PiP draws the layer at its own size.
+    private static let panelSize = CGSize(width: 160, height: 90)
+    /// Where the helper panel waits once PiP runs: behind every app window and
+    /// the desktop icons, but still on screen and fully opaque (a transparent
+    /// source window makes the PiP window grey).
+    private static let backgroundLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
     /// Once `startPictureInPicture()` was called, how long to wait for AVKit's
     /// didStart / failedToStart before giving up.
     private static let startedTimeout: Duration = .seconds(10)
@@ -362,8 +366,10 @@ final class SystemPictureInPictureSession {
 
     /// The bottom-left corner of the main screen.
     private static func helperFrame() -> NSRect {
-        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
-        return NSRect(x: visible.minX, y: visible.minY, width: panelSize.width, height: panelSize.height)
+        // Bottom centre of the screen: usually under the Dock.
+        let screen = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 800, height: 600)
+        return NSRect(x: screen.midX - panelSize.width / 2, y: screen.minY,
+                      width: panelSize.width, height: panelSize.height)
     }
 
     /// End PiP (closing the PiP window), or give up while still starting.
@@ -384,9 +390,11 @@ final class SystemPictureInPictureSession {
         started = true
         timeoutTask?.cancel()
         timeoutTask = nil
-        // The helper panel has done its job; keep it (and the layer) alive
-        // but invisible.
-        panel?.alphaValue = 0
+        // Keep the helper panel (and the layer) on screen and opaque, but
+        // behind everything: PiP shows the source layer's picture, so making
+        // its window transparent would leave the PiP window grey.
+        panel?.level = Self.backgroundLevel
+        panel?.orderBack(nil)
         SystemPictureInPicture.shared.sessionDidStart(self)
         let callback = completion
         completion = nil
