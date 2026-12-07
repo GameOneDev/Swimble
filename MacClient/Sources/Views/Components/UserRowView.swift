@@ -151,7 +151,9 @@ public struct UserRowView: View {
         }
         .buttonStyle(.plain)
         .help(hasImages ? "View Comment & Images" : "View Comment")
-        .popover(isPresented: $showCommentPopover, arrowEdge: .trailing) {
+        .onDemandPopover(isPresented: $showCommentPopover,
+                         text: showCommentPopover ? store.comment(for: user) : nil,
+                         arrowEdge: .trailing) {
             commentPopoverContent
         }
     }

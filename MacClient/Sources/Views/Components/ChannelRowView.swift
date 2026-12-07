@@ -158,7 +158,9 @@ public struct ChannelRowView: View {
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
         .contentShape(Rectangle())
-        .popover(isPresented: $showDescriptionPopover, arrowEdge: .trailing) {
+        .onDemandPopover(isPresented: $showDescriptionPopover,
+                         text: showDescriptionPopover ? store.channelDescription(for: channel) : nil,
+                         arrowEdge: .trailing) {
             descriptionPopoverContent
         }
         .onHover { hovering in
@@ -166,6 +168,8 @@ public struct ChannelRowView: View {
             hoverTask?.cancel()
             if hovering {
                 guard channel.descriptionHash != nil else { return }
+                // Start fetching now so the text is usually here when the popover opens.
+                _ = store.channelDescription(for: channel)
                 hoverTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(1200))
                     if !Task.isCancelled && isHoveringRow {

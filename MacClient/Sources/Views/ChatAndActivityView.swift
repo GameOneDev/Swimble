@@ -481,7 +481,8 @@ private struct ChatHeaderView: View {
                 }
                 .buttonStyle(.plain)
                 .help(hasImages ? "View channel description & images" : "View channel description")
-                .popover(isPresented: $showChannelDescPopover) {
+                .onDemandPopover(isPresented: $showChannelDescPopover,
+                                 text: showChannelDescPopover ? store.channelDescription(for: ch) : nil) {
                     channelDescriptionPopover(ch: ch)
                 }
             }
