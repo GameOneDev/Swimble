@@ -74,11 +74,19 @@ public struct ServerSplitView: View {
                     Divider()
                 }
                 // Dockable plugin windows (`"presentation": "stage"`), docked mode.
-                let docked = dockedStageWindows
-                if !docked.isEmpty {
-                    PluginStageDock(windows: docked, columnHeight: detailSize.height)
+                // Sized from the height the window offers (a GeometryReader
+                // takes the proposed size, it never grows with its content),
+                // so a tall dock can't push the column past the window.
+                GeometryReader { proxy in
+                    VStack(spacing: 0) {
+                        let docked = dockedStageWindows
+                        if !docked.isEmpty {
+                            PluginStageDock(windows: docked, columnHeight: proxy.size.height)
+                        }
+                        ChatAndActivityView(store: store, showConnectSheet: $showConnectSheet)
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
                 }
-                ChatAndActivityView(store: store, showConnectSheet: $showConnectSheet)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onGeometryChange(for: CGSize.self) { proxy in

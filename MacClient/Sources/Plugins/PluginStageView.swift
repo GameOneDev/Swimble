@@ -12,8 +12,9 @@ struct PluginStageDock: View {
     let columnHeight: CGFloat
 
     static let minHeight: CGFloat = 160
-    /// Room always left for the chat below the dock.
-    private static let chatReserve: CGFloat = 180
+    /// Room always left for the chat below the dock: its header, at least a
+    /// few messages and the composer.
+    private static let chatReserve: CGFloat = 280
 
     /// The user's docked height (0 = default, 45% of the column).
     @AppStorage("Swimble_PluginStageDockHeight") private var storedHeight: Double = 0
