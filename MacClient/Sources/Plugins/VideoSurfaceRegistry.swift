@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Observation
+import VideoToolbox
 
 // MARK: - Video surfaces (swimble.video, Swift side)
 //
@@ -221,19 +222,77 @@ public final class VideoSurfaceRegistry {
 /// renderer's enqueue/flush are documented as callable from any thread).
 final class VideoRendererBox: @unchecked Sendable {
     let renderer: AVSampleBufferVideoRenderer
+    /// Set for the Picture in Picture source (see `FrameSizeNormalizer`).
+    private let normalizer: FrameSizeNormalizer?
 
-    init(_ renderer: AVSampleBufferVideoRenderer) {
+    init(_ renderer: AVSampleBufferVideoRenderer, fixedFrameSize: Bool = false) {
         self.renderer = renderer
+        self.normalizer = fixedFrameSize ? FrameSizeNormalizer() : nil
     }
 
     /// Show `sample` now; called on the present queue only.
     func enqueue(_ sample: CMSampleBuffer) {
+        guard let sample = normalizer.map({ $0.normalize(sample) }) ?? sample else { return }
         if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
             renderer.flush()
         }
         if renderer.isReadyForMoreMediaData {
             renderer.enqueue(sample)
         }
+    }
+}
+
+/// Keeps every frame a renderer gets at one pixel size. On macOS, AVKit lays
+/// the Picture in Picture window out again whenever the source's frame size
+/// changes, and leaves the picture off-centre; so the PiP source gets frames
+/// scaled (letterboxed if the shape changes) to the size it started with, at
+/// least 1280 pixels on the long side. Frames already that size pass through
+/// untouched. Used on the present queue only.
+final class FrameSizeNormalizer {
+    private var size: (width: Int, height: Int)?
+    private var pool: CVPixelBufferPool?
+    private var session: VTPixelTransferSession?
+
+    static let minimumLongSide = 1280
+
+    /// `sample` at the fixed size; `nil` if a frame could not be converted.
+    func normalize(_ sample: CMSampleBuffer) -> CMSampleBuffer? {
+        guard let source = CMSampleBufferGetImageBuffer(sample) else { return sample }
+        let width = CVPixelBufferGetWidth(source), height = CVPixelBufferGetHeight(source)
+        guard width > 0, height > 0 else { return sample }
+        if size == nil { setUp(width: width, height: height) }
+        guard let size, let pool, let session else { return sample }
+        if width == size.width && height == size.height { return sample }
+        var output: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &output) == kCVReturnSuccess,
+              let output,
+              VTPixelTransferSessionTransferImage(session, from: source, to: output) == noErr else { return nil }
+        return VideoSampleFactory.makeSampleBuffer(output)
+    }
+
+    private func setUp(width: Int, height: Int) {
+        var w = width, h = height
+        let long = max(w, h)
+        if long < Self.minimumLongSide {
+            let factor = Double(Self.minimumLongSide) / Double(long)
+            w = Int((Double(w) * factor).rounded())
+            h = Int((Double(h) * factor).rounded())
+        }
+        // NV12 needs even dimensions.
+        w += w % 2
+        h += h % 2
+        var newSession: VTPixelTransferSession?
+        guard VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &newSession) == noErr,
+              let newSession,
+              let newPool = VideoSampleFactory.makeNV12Pool(width: w, height: h) else { return }
+        VTSessionSetProperty(newSession, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Letterbox)
+        session = newSession
+        pool = newPool
+        size = (w, h)
+    }
+
+    deinit {
+        if let session { VTPixelTransferSessionInvalidate(session) }
     }
 }
 

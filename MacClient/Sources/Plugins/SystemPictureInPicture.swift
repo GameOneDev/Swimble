@@ -236,7 +236,9 @@ final class SystemPictureInPictureSession {
         let registry = VideoSurfaceRegistry.shared
         // The source view attaches to the frame router on init, exactly like
         // an inline surface view.
-        let view = VideoSurfaceNSView(surface: surface)
+        // Fixed frame size: AVKit re-lays out the PiP window (off-centre) when
+        // the source's resolution changes.
+        let view = VideoSurfaceNSView(surface: surface, fixedFrameSize: true)
         let sourceSize = Self.initialSourceSize(aspect: registry.displayAspect(for: surface) ?? 16.0 / 9.0)
         view.frame = NSRect(origin: .zero, size: sourceSize)
         view.autoresizingMask = [.width, .height]
@@ -432,6 +434,41 @@ final class SystemPictureInPictureSession {
         return line
     }
 
+    /// Centre AVKit's content layer (the copy of the source picture) in its
+    /// CALayerHost. When the stream's resolution changes AVKit moves it (logs
+    /// showed its position going from the window's centre to elsewhere),
+    /// leaving the picture off-centre. Returns whether it had to move it.
+    private static func centreContentLayers(in layer: CALayer, depth: Int = 0) -> Bool {
+        var moved = false
+        for sub in layer.sublayers ?? [] {
+            if String(describing: type(of: sub)).hasPrefix("AVSampleBuffer"), layer.bounds.width > 1 {
+                let centre = CGPoint(x: layer.bounds.midX, y: layer.bounds.midY)
+                let anchored = sub.anchorPoint == CGPoint(x: 0.5, y: 0.5)
+                if !anchored || abs(sub.position.x - centre.x) > 0.5 || abs(sub.position.y - centre.y) > 0.5 {
+                    NSLog("Swimble PiP: PiP content layer at %@ (bounds %@), centring in %@",
+                          NSStringFromPoint(sub.position), NSStringFromRect(sub.bounds), NSStringFromRect(layer.bounds))
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    if !anchored { sub.anchorPoint = CGPoint(x: 0.5, y: 0.5) }
+                    sub.position = centre
+                    CATransaction.commit()
+                    moved = true
+                }
+            } else if depth < 6 {
+                moved = centreContentLayers(in: sub, depth: depth + 1) || moved
+            }
+        }
+        return moved
+    }
+
+    /// AVKit's video container layers inside the PiP window's copy of the
+    /// source (`AVSampleBufferDisplayLayerVideoContainerLayer`).
+    private static func videoContainerLayers(in layer: CALayer, into result: inout [CALayer], depth: Int = 0) {
+        if String(describing: type(of: layer)) == "AVSampleBufferDisplayLayerVideoContainerLayer" { result.append(layer) }
+        guard depth < 8 else { return }
+        for sub in layer.sublayers ?? [] { videoContainerLayers(in: sub, into: &result, depth: depth + 1) }
+    }
+
     /// The PiP window's views showing the copied source layer.
     private static func copyViews(in view: NSView, into result: inout [NSView]) {
         if String(describing: type(of: view)).contains("SampleBufferDisplayLayerHostView") { result.append(view) }
@@ -453,6 +490,25 @@ final class SystemPictureInPictureSession {
             NSLog("Swimble PiP: PiP video view moved to %@, restoring %@",
                   NSStringFromRect(view.frame), NSStringFromRect(parent.bounds))
             view.frame = parent.bounds
+        }
+        // The logs show the CALayerHost under the content view's own layer.
+        if let root = content.layer { _ = Self.centreContentLayers(in: root) }
+        // When the stream's resolution changes, AVKit resizes the video
+        // container inside the PiP window to the video's own size, centred on
+        // itself, so the picture ends up off-centre and cropped. It must match
+        // the PiP window (as AVKit sets it up at first).
+        if let root = content.layer {
+            var containers: [CALayer] = []
+            Self.videoContainerLayers(in: root, into: &containers)
+            let target = CGRect(origin: .zero, size: content.bounds.size)
+            let center = CGPoint(x: target.midX, y: target.midY)
+            for layer in containers where layer.bounds != target || layer.position != center {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.bounds = target
+                layer.position = center
+                CATransaction.commit()
+            }
         }
         // Log the PiP window's layout whenever it changes (at most 20 times),
         // to diagnose what macOS rearranges.

@@ -111,8 +111,12 @@ final class VideoSurfaceNSView: NSView {
 
     private var viewKey: ObjectIdentifier { ObjectIdentifier(self) }
 
-    init(surface: UInt64) {
+    /// Picture in Picture source: frames are kept at one pixel size.
+    private let fixedFrameSize: Bool
+
+    init(surface: UInt64, fixedFrameSize: Bool = false) {
         self.surface = surface
+        self.fixedFrameSize = fixedFrameSize
         super.init(frame: .zero)
         hostLayer.backgroundColor = NSColor.black.cgColor
         hostLayer.masksToBounds = true
@@ -149,7 +153,8 @@ final class VideoSurfaceNSView: NSView {
         guard !attached else { return }
         attached = true
         VideoFrameRouter.shared.attach(surface: surface, view: viewKey,
-                                       renderer: VideoRendererBox(displayLayer.sampleBufferRenderer))
+                                       renderer: VideoRendererBox(displayLayer.sampleBufferRenderer,
+                                                                  fixedFrameSize: fixedFrameSize))
     }
 
     /// The SwiftUI view went away: stop receiving frames and tell the plugin.
