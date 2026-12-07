@@ -485,24 +485,14 @@ enum VideoSampleFactory {
               let chromaBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) else { return false }
         let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
-        let chromaWidth = (width + 1) / 2
-        let chromaHeight = (height + 1) / 2
-        guard lumaStride >= width, chromaStride >= chromaWidth * 2 else { return false }
-
-        let source = UnsafeRawPointer(y)
-        for row in 0..<height {
-            (lumaBase + row * lumaStride).copyMemory(from: source + row * strideY, byteCount: width)
-        }
-        let chroma = chromaBase.assumingMemoryBound(to: UInt8.self)
-        for row in 0..<chromaHeight {
-            let destination = chroma + row * chromaStride
-            let uRow = u + row * strideU
-            let vRow = v + row * strideV
-            for x in 0..<chromaWidth {
-                destination[2 * x] = uRow[x]
-                destination[2 * x + 1] = vRow[x]
-            }
-        }
+        guard lumaStride >= width, chromaStride >= ((width + 1) / 2) * 2 else { return false }
+        // The chroma interleave is per pixel: do it in optimized Rust, not
+        // Swift (a Debug build runs it at -Onone, far below 60 fps).
+        let status = swimble_video_i420_to_nv12(y, u, v, Int32(strideY), Int32(strideU), Int32(strideV),
+                                                UInt32(width), UInt32(height),
+                                                lumaBase.assumingMemoryBound(to: UInt8.self), lumaStride,
+                                                chromaBase.assumingMemoryBound(to: UInt8.self), chromaStride)
+        guard status == SwimbleStatus.ok else { return false }
         return true
     }
 }

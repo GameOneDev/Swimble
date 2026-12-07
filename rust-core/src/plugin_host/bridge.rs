@@ -104,6 +104,65 @@ pub unsafe extern "C" fn swimble_bridge_install(
     })
 }
 
+/// Copy an I420 frame into NV12 planes of the same size (Swift's I420
+/// presentation path fills pooled CVPixelBuffers with this).
+///
+/// # Safety
+/// Each source plane must cover `rows * stride` readable bytes (the last
+/// row only `width` of them); `dst_y` must cover `height * dst_stride_y` and
+/// `dst_uv` `ceil(height / 2) * dst_stride_uv` writable bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn swimble_video_i420_to_nv12(
+    y: *const u8,
+    u: *const u8,
+    v: *const u8,
+    stride_y: i32,
+    stride_u: i32,
+    stride_v: i32,
+    width: u32,
+    height: u32,
+    dst_y: *mut u8,
+    dst_stride_y: usize,
+    dst_uv: *mut u8,
+    dst_stride_uv: usize,
+) -> swimble_status_t {
+    guarded(|| {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let (sy, su, sv) = (stride_y as usize, stride_u as usize, stride_v as usize);
+        if y.is_null() || u.is_null() || v.is_null() || dst_y.is_null() || dst_uv.is_null() {
+            return SWIMBLE_INVALID_ARG;
+        }
+        if w == 0
+            || h == 0
+            || stride_y < 0
+            || stride_u < 0
+            || stride_v < 0
+            || sy < w
+            || su < cw
+            || sv < cw
+            || dst_stride_y < w
+            || dst_stride_uv < cw * 2
+        {
+            return SWIMBLE_INVALID_ARG;
+        }
+        for row in 0..h {
+            std::ptr::copy_nonoverlapping(y.add(row * sy), dst_y.add(row * dst_stride_y), w);
+        }
+        for row in 0..ch {
+            let u_row = std::slice::from_raw_parts(u.add(row * su), cw);
+            let v_row = std::slice::from_raw_parts(v.add(row * sv), cw);
+            let out = std::slice::from_raw_parts_mut(dst_uv.add(row * dst_stride_uv), cw * 2);
+            for ((pair, &cb), &cr) in out.chunks_exact_mut(2).zip(u_row).zip(v_row) {
+                pair[0] = cb;
+                pair[1] = cr;
+            }
+        }
+        SWIMBLE_OK
+    })
+}
+
 /// Deliver a capture video frame (borrowed CVPixelBufferRef) to the stream's
 /// plugin sink.
 ///
@@ -206,11 +265,26 @@ mod tests {
         type Audio =
             unsafe extern "C" fn(u64, *const f32, usize, u32, u32, i64) -> swimble_status_t;
         type End = extern "C" fn(u64, swimble_status_t) -> swimble_status_t;
+        type Nv12 = unsafe extern "C" fn(
+            *const u8,
+            *const u8,
+            *const u8,
+            i32,
+            i32,
+            i32,
+            u32,
+            u32,
+            *mut u8,
+            usize,
+            *mut u8,
+            usize,
+        ) -> swimble_status_t;
         // The exported functions must have exactly these types.
         let _: Install = swimble_bridge_install;
         let _: Video = swimble_capture_deliver_video;
         let _: Audio = swimble_capture_deliver_audio;
         let _: End = swimble_capture_end;
+        let _: Nv12 = swimble_video_i420_to_nv12;
         let v = vec![
             (
                 "SwimbleVideoBridgeV1.present_pixel_buffer".to_string(),
@@ -235,6 +309,10 @@ mod tests {
             (
                 "fn swimble_capture_end".to_string(),
                 std::any::type_name::<End>(),
+            ),
+            (
+                "fn swimble_video_i420_to_nv12".to_string(),
+                std::any::type_name::<Nv12>(),
             ),
         ];
         compare_signatures(&c, &["SwimbleVideoBridgeV1"], &v);
@@ -295,5 +373,54 @@ mod tests {
                 SWIMBLE_INVALID_ARG
             );
         }
+    }
+
+    #[test]
+    fn i420_to_nv12_interleaves_chroma_and_respects_strides() {
+        // 3x3 frame: chroma is 2x2; source strides padded, destination too.
+        let y: Vec<u8> = (0..4 * 3).map(|i| i as u8).collect(); // stride 4
+        let u = [10u8, 11, 0, 12, 13, 0]; // stride 3
+        let v = [20u8, 21, 0, 22, 23, 0];
+        let mut dy = [0u8; 5 * 3];
+        let mut duv = [0u8; 6 * 2];
+        let status = unsafe {
+            swimble_video_i420_to_nv12(
+                y.as_ptr(),
+                u.as_ptr(),
+                v.as_ptr(),
+                4,
+                3,
+                3,
+                3,
+                3,
+                dy.as_mut_ptr(),
+                5,
+                duv.as_mut_ptr(),
+                6,
+            )
+        };
+        assert_eq!(status, SWIMBLE_OK);
+        assert_eq!(&dy[0..3], &[0, 1, 2]);
+        assert_eq!(&dy[5..8], &[4, 5, 6]);
+        assert_eq!(&dy[10..13], &[8, 9, 10]);
+        assert_eq!(&duv[0..4], &[10, 20, 11, 21]);
+        assert_eq!(&duv[6..10], &[12, 22, 13, 23]);
+        let bad = unsafe {
+            swimble_video_i420_to_nv12(
+                y.as_ptr(),
+                u.as_ptr(),
+                v.as_ptr(),
+                2,
+                3,
+                3,
+                3,
+                3,
+                dy.as_mut_ptr(),
+                5,
+                duv.as_mut_ptr(),
+                6,
+            )
+        };
+        assert_eq!(bad, SWIMBLE_INVALID_ARG);
     }
 }

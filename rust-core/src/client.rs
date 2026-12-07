@@ -3685,7 +3685,11 @@ impl ClientHostConn {
         let (sender_session, sender_name) = {
             let state = read_lock(&self.state);
             let me = state.my_session.unwrap_or(0);
-            let name = state.users.get(&me).map(|u| u.name.clone()).unwrap_or_else(|| "Me".to_string());
+            let name = state
+                .users
+                .get(&me)
+                .map(|u| u.name.clone())
+                .unwrap_or_else(|| "Me".to_string());
             (me, name)
         };
         ChatMessage {
@@ -4665,7 +4669,11 @@ mod plugin_host_tests {
             message: "hello".into(),
             ..Default::default()
         };
-        let sent = r.hc.send_user_text(msg).await.unwrap().expect("not dropped");
+        let sent =
+            r.hc.send_user_text(msg)
+                .await
+                .unwrap()
+                .expect("not dropped");
         assert_eq!(sent.message, "hello");
         assert_eq!(r.hc.sent_chat_message(&sent).channel_id, Some(0));
         let (t, p) = next(&mut r);

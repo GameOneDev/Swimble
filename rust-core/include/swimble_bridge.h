@@ -64,6 +64,16 @@ swimble_status_t swimble_capture_deliver_audio(uint64_t stream, const float *pcm
 /** End a capture stream; `status` is SWIMBLE_OK on a normal stop. */
 swimble_status_t swimble_capture_end(uint64_t stream, swimble_status_t status);
 
+/**
+ * Copy an I420 frame into NV12 planes (Y, then interleaved Cb/Cr) of the
+ * same size, e.g. a locked CVPixelBuffer. Optimized Rust, so the per-pixel
+ * chroma interleave never runs as (possibly unoptimized) Swift.
+ */
+swimble_status_t swimble_video_i420_to_nv12(const uint8_t *y, const uint8_t *u, const uint8_t *v, int32_t stride_y,
+											int32_t stride_u, int32_t stride_v, uint32_t width, uint32_t height,
+											uint8_t *dst_y, size_t dst_stride_y, uint8_t *dst_uv,
+											size_t dst_stride_uv);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

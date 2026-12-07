@@ -147,7 +147,9 @@ async fn start_mock(behavior: Behavior) -> Mock {
             let mut crypt = CryptStateOCB2::new(&key16, &server_nonce, &client_nonce);
             let mut buf = [0u8; 2048];
             loop {
-                let Ok((n, from)) = udp.recv_from(&mut buf).await else { break };
+                let Ok((n, from)) = udp.recv_from(&mut buf).await else {
+                    break;
+                };
                 sink.lock().unwrap().push(buf[..n].to_vec());
                 if !crypt_enabled {
                     continue;
@@ -166,11 +168,15 @@ async fn start_mock(behavior: Behavior) -> Mock {
 
     tokio::spawn(async move {
         loop {
-            let Ok((tcp, _)) = listener.accept().await else { break };
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
             let acceptor = acceptor.clone();
             let behavior = behavior.clone();
             tokio::spawn(async move {
-                let Ok(tls) = acceptor.accept(tcp).await else { return };
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
                 let (mut rd, mut wr) = tokio::io::split(tls);
                 // Version + Authenticate
                 for _ in 0..2 {
@@ -180,21 +186,39 @@ async fn start_mock(behavior: Behavior) -> Mock {
                 }
                 match behavior {
                     Behavior::Reject => {
-                        let r = proto::Reject { r#type: Some(3), reason: Some("nope".into()) };
+                        let r = proto::Reject {
+                            r#type: Some(3),
+                            reason: Some("nope".into()),
+                        };
                         let _ = write_raw_packet(&mut wr, TYPE_REJECT, &r.encode_to_vec()).await;
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                     Behavior::NeverSync => loop {
-                        let p = proto::Ping { timestamp: Some(1), ..Default::default() };
-                        if write_raw_packet(&mut wr, TYPE_PING, &p.encode_to_vec()).await.is_err() {
+                        let p = proto::Ping {
+                            timestamp: Some(1),
+                            ..Default::default()
+                        };
+                        if write_raw_packet(&mut wr, TYPE_PING, &p.encode_to_vec())
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     },
-                    Behavior::Sync { root_name, spam, recording_allowed, crypt } => {
+                    Behavior::Sync {
+                        root_name,
+                        spam,
+                        recording_allowed,
+                        crypt,
+                    } => {
                         let mut first: Vec<(u16, Vec<u8>)> = vec![pkt(
                             TYPE_CHANNEL_STATE,
-                            &proto::ChannelState { channel_id: Some(0), name: Some(root_name.into()), ..Default::default() },
+                            &proto::ChannelState {
+                                channel_id: Some(0),
+                                name: Some(root_name.into()),
+                                ..Default::default()
+                            },
                         )];
                         if crypt {
                             first.push(pkt(
@@ -208,12 +232,19 @@ async fn start_mock(behavior: Behavior) -> Mock {
                         }
                         first.push(pkt(
                             TYPE_SERVER_SYNC,
-                            &proto::ServerSync { session: Some(1), max_bandwidth: Some(72000), ..Default::default() },
+                            &proto::ServerSync {
+                                session: Some(1),
+                                max_bandwidth: Some(72000),
+                                ..Default::default()
+                            },
                         ));
                         if let Some(allowed) = recording_allowed {
                             first.push(pkt(
                                 TYPE_SERVER_CONFIG,
-                                &proto::ServerConfig { recording_allowed: Some(allowed), ..Default::default() },
+                                &proto::ServerConfig {
+                                    recording_allowed: Some(allowed),
+                                    ..Default::default()
+                                },
                             ));
                         }
                         for (t, p) in first {
@@ -239,8 +270,13 @@ async fn start_mock(behavior: Behavior) -> Mock {
                         }
                     }
                     Behavior::StallAfterSync => {
-                        let s = proto::ServerSync { session: Some(1), max_bandwidth: Some(72000), ..Default::default() };
-                        let _ = write_raw_packet(&mut wr, TYPE_SERVER_SYNC, &s.encode_to_vec()).await;
+                        let s = proto::ServerSync {
+                            session: Some(1),
+                            max_bandwidth: Some(72000),
+                            ..Default::default()
+                        };
+                        let _ =
+                            write_raw_packet(&mut wr, TYPE_SERVER_SYNC, &s.encode_to_vec()).await;
                         // Never read again: the client's writes will eventually block.
                         tokio::time::sleep(Duration::from_secs(60)).await;
                     }
@@ -249,7 +285,11 @@ async fn start_mock(behavior: Behavior) -> Mock {
             });
         }
     });
-    Mock { port, fingerprint, udp_received }
+    Mock {
+        port,
+        fingerprint,
+        udp_received,
+    }
 }
 
 fn client() -> (Arc<MumbleClient>, Recorder) {
@@ -258,10 +298,23 @@ fn client() -> (Arc<MumbleClient>, Recorder) {
 }
 
 fn connect(c: &MumbleClient, host: &str, m: &Mock) {
-    c.connect(host.into(), m.port, "tester".into(), None, None, None, Some(m.fingerprint.clone()));
+    c.connect(
+        host.into(),
+        m.port,
+        "tester".into(),
+        None,
+        None,
+        None,
+        Some(m.fingerprint.clone()),
+    );
 }
 
-const SYNC: Behavior = Behavior::Sync { root_name: "Root", spam: None, recording_allowed: None, crypt: false };
+const SYNC: Behavior = Behavior::Sync {
+    root_name: "Root",
+    spam: None,
+    recording_allowed: None,
+    crypt: false,
+};
 
 // ------------------------------------------------------------------- tests
 
@@ -274,11 +327,19 @@ async fn handshake_deadline_ends_connect_even_while_pings_arrive() {
     c.set_network_timeouts_ms(600, 10_000);
     connect(&c, "127.0.0.1", &m);
     eventually("handshake timeout error", 5, || {
-        rec.all().iter().any(|e| matches!(e, Ev::Error(ConnectionErrorKind::HandshakeTimeout, _)))
+        rec.all()
+            .iter()
+            .any(|e| matches!(e, Ev::Error(ConnectionErrorKind::HandshakeTimeout, _)))
     })
     .await;
-    eventually("Failed status", 2, || rec.last_status() == Some(ConnectionStatus::Failed)).await;
-    assert!(!c.disconnect_reason().is_empty(), "the user must be told why");
+    eventually("Failed status", 2, || {
+        rec.last_status() == Some(ConnectionStatus::Failed)
+    })
+    .await;
+    assert!(
+        !c.disconnect_reason().is_empty(),
+        "the user must be told why"
+    );
 }
 
 /// NET-05: a rejection is reported as Rejected, and the session ends as Failed
@@ -292,7 +353,10 @@ async fn rejection_is_reported_and_ends_failed() {
         rec.all().iter().any(|e| matches!(e, Ev::Error(ConnectionErrorKind::Rejected, msg) if msg.contains("Wrong user password")))
     })
     .await;
-    eventually("Failed status", 2, || rec.last_status() == Some(ConnectionStatus::Failed)).await;
+    eventually("Failed status", 2, || {
+        rec.last_status() == Some(ConnectionStatus::Failed)
+    })
+    .await;
     assert_eq!(c.get_connection_status(), ConnectionStatus::Failed);
 }
 
@@ -301,10 +365,17 @@ async fn rejection_is_reported_and_ends_failed() {
 async fn unreachable_server_reports_a_reason() {
     let (c, rec) = client();
     // Bind then drop to obtain a port that refuses connections.
-    let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     c.connect("127.0.0.1".into(), port, "t".into(), None, None, None, None);
     eventually("unreachable error", 8, || {
-        rec.all().iter().any(|e| matches!(e, Ev::Error(ConnectionErrorKind::Unreachable, _)))
+        rec.all()
+            .iter()
+            .any(|e| matches!(e, Ev::Error(ConnectionErrorKind::Unreachable, _)))
     })
     .await;
     assert_eq!(rec.last_status(), Some(ConnectionStatus::Failed));
@@ -313,34 +384,63 @@ async fn unreachable_server_reports_a_reason() {
 /// NET-02: after switching A -> B, nothing from A may reach the UI or B's state.
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_servers_silences_the_old_session() {
-    let a = start_mock(Behavior::Sync { root_name: "A-root", spam: Some("A-late"), recording_allowed: None, crypt: false }).await;
-    let b = start_mock(Behavior::Sync { root_name: "B-root", spam: None, recording_allowed: None, crypt: false }).await;
+    let a = start_mock(Behavior::Sync {
+        root_name: "A-root",
+        spam: Some("A-late"),
+        recording_allowed: None,
+        crypt: false,
+    })
+    .await;
+    let b = start_mock(Behavior::Sync {
+        root_name: "B-root",
+        spam: None,
+        recording_allowed: None,
+        crypt: false,
+    })
+    .await;
     let (c, rec) = client();
     connect(&c, "127.0.0.1", &a);
     eventually("A connected and chattering", 5, || {
-        rec.all().iter().any(|e| matches!(e, Ev::Channels(n) if n.iter().any(|x| x == "A-late")))
+        rec.all()
+            .iter()
+            .any(|e| matches!(e, Ev::Channels(n) if n.iter().any(|x| x == "A-late")))
     })
     .await;
     let gen_a = c.connection_generation();
     connect(&c, "127.0.0.1", &b);
     assert!(c.connection_generation() > gen_a);
     let mark = rec.len(); // everything from the A->B switch itself is before this
-    eventually("B connected", 5, || rec.last_status() == Some(ConnectionStatus::Connected)).await;
+    eventually("B connected", 5, || {
+        rec.last_status() == Some(ConnectionStatus::Connected)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(500)).await; // A would have sent ~25 more updates
     let after: Vec<_> = rec.all().into_iter().skip(mark).collect();
     assert!(
-        !after.iter().any(|e| matches!(e, Ev::Channels(n) if n.iter().any(|x| x == "A-late" || x == "A-root"))),
+        !after.iter().any(
+            |e| matches!(e, Ev::Channels(n) if n.iter().any(|x| x == "A-late" || x == "A-root"))
+        ),
         "stale events from A reached the client: {after:?}"
     );
     let names: Vec<String> = c.get_channels().into_iter().map(|c| c.name).collect();
-    assert_eq!(names, vec!["B-root".to_string()], "B's channel list must contain only B's data");
+    assert_eq!(
+        names,
+        vec!["B-root".to_string()],
+        "B's channel list must contain only B's data"
+    );
 }
 
 /// NET-02: rapid repeated Connect/Disconnect settles on the last request only.
 #[tokio::test(flavor = "multi_thread")]
 async fn rapid_reconnect_settles_on_the_last_request() {
     let a = start_mock(SYNC).await;
-    let b = start_mock(Behavior::Sync { root_name: "B-root", spam: None, recording_allowed: None, crypt: false }).await;
+    let b = start_mock(Behavior::Sync {
+        root_name: "B-root",
+        spam: None,
+        recording_allowed: None,
+        crypt: false,
+    })
+    .await;
     let (c, rec) = client();
     for _ in 0..5 {
         connect(&c, "127.0.0.1", &a);
@@ -365,14 +465,31 @@ async fn reconnect_clears_session_scoped_state() {
     let a = start_mock(SYNC).await;
     let (c, _rec) = client();
     connect(&c, "127.0.0.1", &a);
-    eventually("connected", 5, || c.get_connection_status() == ConnectionStatus::Connected).await;
+    eventually("connected", 5, || {
+        c.get_connection_status() == ConnectionStatus::Connected
+    })
+    .await;
     c.set_user_local_volume(7, 0.1);
-    c.set_voice_target(mumble_core::VoiceTargetConfig { id: 3, sessions: vec![9], channel_id: None, group: None, links: false, children: false });
+    c.set_voice_target(mumble_core::VoiceTargetConfig {
+        id: 3,
+        sessions: vec![9],
+        channel_id: None,
+        group: None,
+        links: false,
+        children: false,
+    });
     c.set_active_voice_target_id(3);
     assert_eq!(c.get_active_voice_target_id(), 3);
     connect(&c, "127.0.0.1", &a);
-    assert_eq!(c.get_active_voice_target_id(), 0, "a whisper target must not outlive its session");
-    eventually("reconnected", 5, || c.get_connection_status() == ConnectionStatus::Connected).await;
+    assert_eq!(
+        c.get_active_voice_target_id(),
+        0,
+        "a whisper target must not outlive its session"
+    );
+    eventually("reconnected", 5, || {
+        c.get_connection_status() == ConnectionStatus::Connected
+    })
+    .await;
 }
 
 /// NET-03: UDP must go to the exact peer that accepted TCP. The mock listens on
@@ -380,32 +497,66 @@ async fn reconnect_clears_session_scoped_state() {
 /// first) must still deliver the UDP datagram there.
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_uses_the_established_tcp_peer() {
-    let m = start_mock(Behavior::Sync { root_name: "Root", spam: None, recording_allowed: None, crypt: true }).await;
+    let m = start_mock(Behavior::Sync {
+        root_name: "Root",
+        spam: None,
+        recording_allowed: None,
+        crypt: true,
+    })
+    .await;
     let (c, _rec) = client();
     connect(&c, "localhost", &m);
-    eventually("UDP datagram at the TCP peer", 8, || !m.udp_received.lock().unwrap().is_empty()).await;
+    eventually("UDP datagram at the TCP peer", 8, || {
+        !m.udp_received.lock().unwrap().is_empty()
+    })
+    .await;
 }
 
 /// NET-04: a UDP reply must not reset the TCP latency, and vice versa.
 #[tokio::test(flavor = "multi_thread")]
 async fn udp_ping_reply_keeps_the_tcp_measurement() {
-    let m = start_mock(Behavior::Sync { root_name: "Root", spam: None, recording_allowed: None, crypt: true }).await;
+    let m = start_mock(Behavior::Sync {
+        root_name: "Root",
+        spam: None,
+        recording_allowed: None,
+        crypt: true,
+    })
+    .await;
     let (c, rec) = client();
     connect(&c, "127.0.0.1", &m);
     // UDP pings go out immediately; the first TCP ping goes out after ~5 s.
-    eventually("udp sample", 8, || rec.all().iter().any(|e| matches!(e, Ev::Ping(_, u) if *u > 0.0))).await;
-    eventually("tcp sample", 12, || rec.all().iter().any(|e| matches!(e, Ev::Ping(t, _) if *t > 0.0))).await;
+    eventually("udp sample", 8, || {
+        rec.all()
+            .iter()
+            .any(|e| matches!(e, Ev::Ping(_, u) if *u > 0.0))
+    })
+    .await;
+    eventually("tcp sample", 12, || {
+        rec.all()
+            .iter()
+            .any(|e| matches!(e, Ev::Ping(t, _) if *t > 0.0))
+    })
+    .await;
     let events = rec.all();
-    let first_tcp = events.iter().position(|e| matches!(e, Ev::Ping(t, _) if *t > 0.0)).unwrap();
+    let first_tcp = events
+        .iter()
+        .position(|e| matches!(e, Ev::Ping(t, _) if *t > 0.0))
+        .unwrap();
     // Wait for another UDP reply after the TCP sample, if one arrives in time.
     tokio::time::sleep(Duration::from_secs(1)).await;
     for e in rec.all().iter().skip(first_tcp) {
         if let Ev::Ping(t, _) = e {
-            assert!(*t > 0.0, "TCP latency was reset to zero by a later event: {e:?}");
+            assert!(
+                *t > 0.0,
+                "TCP latency was reset to zero by a later event: {e:?}"
+            );
         }
     }
     let info = c.get_server_connection_info();
-    assert!(info.tcp_ping_ms > 0.0 && info.udp_ping_ms > 0.0, "both measurements kept: {info:?}");
+    assert!(
+        info.tcp_ping_ms > 0.0 && info.udp_ping_ms > 0.0,
+        "both measurements kept: {info:?}"
+    );
 }
 
 /// NET-06: a peer that stops reading must end the session promptly instead of
@@ -416,7 +567,10 @@ async fn stalled_writer_wakes_the_session_and_overflow_is_reported() {
     let (c, rec) = client();
     c.set_network_timeouts_ms(30_000, 400);
     connect(&c, "127.0.0.1", &m);
-    eventually("connected", 5, || c.get_connection_status() == ConnectionStatus::Connected).await;
+    eventually("connected", 5, || {
+        c.get_connection_status() == ConnectionStatus::Connected
+    })
+    .await;
     let big = "x".repeat(60_000);
     let end = Instant::now() + Duration::from_secs(20);
     while c.get_connection_status() == ConnectionStatus::Connected && Instant::now() < end {
@@ -425,8 +579,21 @@ async fn stalled_writer_wakes_the_session_and_overflow_is_reported() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_ne!(c.get_connection_status(), ConnectionStatus::Connected, "writer stall must end the session");
-    assert!(rec.all().iter().any(|e| matches!(e, Ev::Error(ConnectionErrorKind::Io, _))), "{:?}", rec.all().iter().filter(|e| !matches!(e, Ev::CommandFailed(..))).collect::<Vec<_>>());
+    assert_ne!(
+        c.get_connection_status(),
+        ConnectionStatus::Connected,
+        "writer stall must end the session"
+    );
+    assert!(
+        rec.all()
+            .iter()
+            .any(|e| matches!(e, Ev::Error(ConnectionErrorKind::Io, _))),
+        "{:?}",
+        rec.all()
+            .iter()
+            .filter(|e| !matches!(e, Ev::CommandFailed(..)))
+            .collect::<Vec<_>>()
+    );
     assert!(rec.all().iter().any(|e| matches!(e, Ev::CommandFailed(_, r) if r.contains("full") || r.contains("closed") || r.contains("not connected"))));
 }
 
@@ -434,17 +601,35 @@ async fn stalled_writer_wakes_the_session_and_overflow_is_reported() {
 #[tokio::test(flavor = "multi_thread")]
 async fn recording_follows_server_policy() {
     let dir = tempfile::tempdir().unwrap();
-    let denied = start_mock(Behavior::Sync { root_name: "Root", spam: None, recording_allowed: Some(false), crypt: false }).await;
+    let denied = start_mock(Behavior::Sync {
+        root_name: "Root",
+        spam: None,
+        recording_allowed: Some(false),
+        crypt: false,
+    })
+    .await;
     let (c, _rec) = client();
     connect(&c, "127.0.0.1", &denied);
     eventually("policy received", 5, || !c.recording_allowed()).await;
     assert!(!c.start_recording(dir.path().join("denied.wav").to_string_lossy().into()));
     assert!(!c.get_server_connection_info().recording_allowed);
 
-    let allowed = start_mock(Behavior::Sync { root_name: "Root", spam: None, recording_allowed: Some(true), crypt: false }).await;
+    let allowed = start_mock(Behavior::Sync {
+        root_name: "Root",
+        spam: None,
+        recording_allowed: Some(true),
+        crypt: false,
+    })
+    .await;
     connect(&c, "127.0.0.1", &allowed);
-    eventually("connected", 5, || c.get_connection_status() == ConnectionStatus::Connected).await;
-    assert!(c.recording_allowed(), "policy must not leak across connections");
+    eventually("connected", 5, || {
+        c.get_connection_status() == ConnectionStatus::Connected
+    })
+    .await;
+    assert!(
+        c.recording_allowed(),
+        "policy must not leak across connections"
+    );
     assert!(c.start_recording(dir.path().join("ok.wav").to_string_lossy().into()));
     c.stop_recording();
 }
