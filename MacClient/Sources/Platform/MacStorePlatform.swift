@@ -1,0 +1,69 @@
+import AppKit
+
+/// macOS implementation of `StorePlatform`: forwards each requirement to the
+/// existing Mac singletons with unchanged behavior.
+@MainActor
+final class MacStorePlatform: StorePlatform {
+    var settings: any StoreSettings { SettingsState.shared }
+    var isAppActive: Bool { NSApp.isActive }
+    var pttFocusedStore: MumbleStore? { GlobalPTT.shared.activeStore }
+
+    func makeAudioEngine(client: MumbleClient) -> any VoiceAudioEngine {
+        MacAudioEngine(client: client)
+    }
+
+    func focusPTT(on store: MumbleStore?) {
+        GlobalPTT.shared.focus(store: store)
+    }
+
+    func setUnreadBadge(_ count: Int?) {
+        NSApp.dockTile.badgeLabel = count.map { "\($0)" }
+    }
+
+    func performHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    func dispatchEvent(eventName: String, detail: String, store: MumbleStore,
+                       ttsOverride: String?, soundNameOverride: String?) {
+        EventNotificationManager.shared.dispatch(eventName: eventName, detail: detail, store: store,
+                                                 ttsOverride: ttsOverride, soundNameOverride: soundNameOverride)
+    }
+
+    func playWhisperCue() {
+        SoundManager.shared.playWhisper()
+    }
+
+    func playPrioritySpeakerCue(isActive: Bool) {
+        SoundManager.shared.playPrioritySpeaker(isActive: isActive)
+    }
+
+    func speak(_ text: String) {
+        TTSEngine.shared.speakEvent(text)
+    }
+
+    func pluginConnectionChanged(store: MumbleStore) {
+        PluginCenter.shared.connectionChanged(store: store)
+    }
+
+    func runPluginChatCommand(store: MumbleStore, channel: Int32, line: String) -> Bool {
+        PluginCenter.shared.runChatCommand(store: store, channel: channel, line: line)
+    }
+
+    /// Plugins see one global self mute/deaf: the focused window's.
+    func pluginSelfStateChanged(store: MumbleStore) {
+        let focused = GlobalPTT.shared.activeStore
+        if focused === store || focused == nil { HostMirror.shared.pushSelfState(from: store) }
+    }
+
+    func pluginLocalMuteChanged(store: MumbleStore, session: UInt32, muted: Bool) {
+        PluginCenter.shared.localMuteChanged(store: store, session: session, muted: muted)
+    }
+}
+
+extension MacAudioEngine: VoiceAudioEngine {}
+
+extension MumbleStore {
+    /// The Mac engine behind `audioEngine`, for Mac-only members (preview, spectrum, devices, test tone).
+    var macAudioEngine: MacAudioEngine { audioEngine as! MacAudioEngine }
+}

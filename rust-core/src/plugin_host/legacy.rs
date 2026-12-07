@@ -24,6 +24,10 @@ use super::positional::PositionalFrame;
 use super::HostError;
 use std::ffi::{c_char, c_int, c_void};
 
+#[cfg(target_os = "ios")]
+use ios_stubs::*;
+
+#[cfg(not(target_os = "ios"))]
 extern "C" {
     fn swimble_legacy_open(
         dl: *mut c_void,
@@ -49,6 +53,50 @@ extern "C" {
     fn swimble_legacy_is_linked(handle: *mut c_void) -> c_int;
     fn swimble_legacy_unlink(handle: *mut c_void);
     fn swimble_legacy_release(handle: *mut c_void);
+}
+
+/// iOS builds no C++ shim (plugins are macOS-only): legacy plugins are
+/// always rejected there.
+#[cfg(target_os = "ios")]
+#[allow(clippy::too_many_arguments)]
+mod ios_stubs {
+    use std::ffi::{c_char, c_int, c_void};
+
+    pub unsafe fn swimble_legacy_open(
+        _dl: *mut c_void,
+        _name: *mut c_char,
+        _name_cap: usize,
+        _name_len: *mut usize,
+        _desc: *mut c_char,
+        _desc_cap: usize,
+        _desc_len: *mut usize,
+        err: *mut c_int,
+    ) -> *mut c_void {
+        if !err.is_null() {
+            *err = 1;
+        }
+        std::ptr::null_mut()
+    }
+    pub unsafe fn swimble_legacy_has_plugin2(_handle: *mut c_void) -> c_int {
+        0
+    }
+    pub unsafe fn swimble_legacy_fetch(
+        _handle: *mut c_void,
+        _vectors: *mut f32,
+        _ctx: *mut c_char,
+        _ctx_cap: usize,
+        _ctx_len: *mut usize,
+        _ident: *mut c_char,
+        _ident_cap: usize,
+        _ident_len: *mut usize,
+    ) -> c_int {
+        0
+    }
+    pub unsafe fn swimble_legacy_is_linked(_handle: *mut c_void) -> c_int {
+        0
+    }
+    pub unsafe fn swimble_legacy_unlink(_handle: *mut c_void) {}
+    pub unsafe fn swimble_legacy_release(_handle: *mut c_void) {}
 }
 
 /// Name/description buffer size (longer strings are truncated).
