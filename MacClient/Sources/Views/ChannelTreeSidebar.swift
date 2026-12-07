@@ -256,7 +256,8 @@ struct SearchChannelRow: View {
             Divider()
 
             ScrollView(.vertical, showsIndicators: true) {
-                LazyRichDescriptionView(rawHtml: store.channelDescription(for: channel), accentTint: store.accentTint)
+                LazyRichDescriptionView(rawHtml: store.channelDescription(for: channel), accentTint: store.accentTint,
+                                        retry: { _ = store.channelDescription(for: channel) })
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

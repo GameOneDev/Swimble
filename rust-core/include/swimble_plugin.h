@@ -514,11 +514,16 @@ typedef struct SwimbleConnectionsV1 {
 	 * Full JSON description of one user (session id), richer than the Mumble
 	 * API: {"session","name","user_id","channel","hash","comment"?, "mute",
 	 * "deaf","self_mute","self_deaf","suppressed","priority","recording",
-	 * "talking","has_texture"}.
+	 * "talking","has_texture"}. A long comment is fetched on demand: until it
+	 * arrives "comment" is missing and "comment_pending" is true (this call
+	 * asks the server for it; call again after a SWIMBLE_EV_USER_STATE).
 	 */
 	swimble_status_t(SWIMBLE_CALL *get_user)(const void *host, mumble_connection_t conn, mumble_userid_t session,
 											  SwimbleBuf *out_json);
-	/** Full JSON description of one channel: {"id","parent","name","description"?,"position","temporary","links"}. */
+	/**
+	 * Full JSON description of one channel: {"id","parent","name","description"?,"position","temporary","links"}.
+	 * A long description is fetched on demand like comments ("description_pending").
+	 */
 	swimble_status_t(SWIMBLE_CALL *get_channel)(const void *host, mumble_connection_t conn, mumble_channelid_t channel,
 												 SwimbleBuf *out_json);
 } SwimbleConnectionsV1;

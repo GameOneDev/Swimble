@@ -11,6 +11,7 @@ public struct EditChannelDescriptionModal: View {
     @State private var selectedTab: Int = 0 // 0 = Edit, 1 = Preview
     @State private var isDropTargeted: Bool = false
     @State private var statusNotice: String? = nil
+    @State private var loadFailed = false
     /// False until the current description arrived (it is fetched on demand), so
     /// saving cannot wipe a description that was never loaded.
     @State private var loaded: Bool
@@ -130,6 +131,12 @@ public struct EditChannelDescriptionModal: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
+                    .disabled(!loaded)
+                    .overlay {
+                        if !loaded {
+                            BlobEditorLoadingOverlay(failed: loadFailed) { loaded = true }
+                        }
+                    }
                 } else {
                     // Preview Tab
                     VStack(alignment: .leading, spacing: 8) {
@@ -180,6 +187,10 @@ public struct EditChannelDescriptionModal: View {
             .padding(20)
         }
         .frame(width: 540, height: 400)
+        .task {
+            guard (try? await Task.sleep(for: .seconds(8))) != nil else { return }
+            if !loaded { loadFailed = true }
+        }
         .onChange(of: store.channelDescription(for: channel), initial: true) { _, text in
             guard !loaded, let text else { return }
             descriptionText = text

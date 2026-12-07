@@ -104,14 +104,21 @@ public struct RichDescriptionView: View {
 }
 
 /// Rich text that may still be on its way from the server (comments and channel
-/// descriptions are fetched on demand): shows a spinner until `rawHtml` arrives.
+/// descriptions are fetched on demand): shows a spinner until `rawHtml` arrives,
+/// and a Retry button if it takes too long.
 public struct LazyRichDescriptionView: View {
     public let rawHtml: String?
     public let accentTint: Color
+    /// Asks for the content again (Rust allows a new request after a few seconds).
+    public var retry: (() -> Void)?
 
-    public init(rawHtml: String?, accentTint: Color = .cyan) {
+    @State private var attempt = 0
+    @State private var timedOut = false
+
+    public init(rawHtml: String?, accentTint: Color = .cyan, retry: (() -> Void)? = nil) {
         self.rawHtml = rawHtml
         self.accentTint = accentTint
+        self.retry = retry
     }
 
     public var body: some View {
@@ -119,10 +126,55 @@ public struct LazyRichDescriptionView: View {
             RichDescriptionView(rawHtml: rawHtml, accentTint: accentTint)
         } else {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Loading…").foregroundStyle(.secondary)
+                if timedOut {
+                    Text("Couldn't load.").foregroundStyle(.secondary)
+                    if let retry {
+                        Button("Retry") {
+                            timedOut = false
+                            attempt += 1
+                            retry()
+                        }
+                        .controlSize(.small)
+                    }
+                } else {
+                    ProgressView().controlSize(.small)
+                    Text("Loading…").foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, minHeight: 60)
+            .task(id: attempt) {
+                guard (try? await Task.sleep(for: .seconds(8))) != nil else { return }
+                timedOut = true
+            }
         }
+    }
+}
+
+/// Covers a comment/description editor until the current text was fetched, so
+/// typing cannot be overwritten when it arrives. After a timeout it offers to
+/// edit anyway (starting from empty text).
+public struct BlobEditorLoadingOverlay: View {
+    public let failed: Bool
+    public let editAnyway: () -> Void
+
+    public init(failed: Bool, editAnyway: @escaping () -> Void) {
+        self.failed = failed
+        self.editAnyway = editAnyway
+    }
+
+    public var body: some View {
+        VStack(spacing: 10) {
+            if failed {
+                Text("Couldn't load the current text.")
+                    .foregroundStyle(.secondary)
+                Button("Edit Anyway", action: editAnyway)
+                    .controlSize(.small)
+            } else {
+                ProgressView().controlSize(.small)
+                Text("Loading current text…").foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
     }
 }

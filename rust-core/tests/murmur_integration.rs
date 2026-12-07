@@ -1305,8 +1305,16 @@ async fn channel_descriptions_are_fetched_on_demand() {
             .and_then(|c| c.description_hash.clone())
     };
     let description = format!("<p>{} {tag}</p>", "root description ".repeat(40));
+    let expected_hash: String = {
+        use sha1::Digest;
+        sha1::Sha1::digest(description.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
     admin.set_channel_description(0, description.clone());
-    wait_for(|| root_hash().is_some()).await;
+    // The new hash, not just any (a failed earlier run may have left one).
+    wait_for(|| root_hash().as_deref() == Some(expected_hash.as_str())).await;
     assert!(seen.lock().unwrap().descriptions_changed.is_empty());
     assert_eq!(viewer.channel_description(0), None);
     wait_for(|| seen.lock().unwrap().descriptions_changed.contains(&0)).await;

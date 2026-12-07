@@ -1825,7 +1825,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         let epoch = connectionEpoch.value
         Task { @MainActor [weak self] in
             guard let self = self, epoch == self.connectionEpoch.value else { return }
-            self.avatars.load(sessionId, fetch: self.fetchAvatar)
+            self.avatars.contentChanged(sessionId, fetch: self.fetchAvatar)
         }
     }
 
@@ -1833,7 +1833,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         let epoch = connectionEpoch.value
         Task { @MainActor [weak self] in
             guard let self = self, epoch == self.connectionEpoch.value else { return }
-            self.comments.load(sessionId, fetch: self.fetchComment)
+            self.comments.contentChanged(sessionId, fetch: self.fetchComment)
         }
     }
 
@@ -1841,7 +1841,7 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
         let epoch = connectionEpoch.value
         Task { @MainActor [weak self] in
             guard let self = self, epoch == self.connectionEpoch.value else { return }
-            self.descriptions.load(channelId, fetch: self.fetchDescription)
+            self.descriptions.contentChanged(channelId, fetch: self.fetchDescription)
         }
     }
 

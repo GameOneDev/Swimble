@@ -18,9 +18,14 @@ pub struct Blob<T: ?Sized> {
     pub hash: Option<String>,
     /// The content matching `hash`, once received.
     pub content: Option<Arc<T>>,
-    /// A `RequestBlob` for the current hash was sent.
-    pub requested: bool,
+    /// When a `RequestBlob` for the current hash was last sent. A request may
+    /// be repeated after [`BLOB_REQUEST_RETRY`] (the send failed, e.g. a full
+    /// command queue, or the server never answered).
+    pub requested: Option<std::time::Instant>,
 }
+
+/// How long a sent `RequestBlob` blocks asking again for the same blob.
+pub const BLOB_REQUEST_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl<T: ?Sized> Clone for Blob<T> {
     fn clone(&self) -> Self {
@@ -37,7 +42,7 @@ impl<T: ?Sized> Default for Blob<T> {
         Self {
             hash: None,
             content: None,
-            requested: false,
+            requested: None,
         }
     }
 }
@@ -59,12 +64,17 @@ impl<T: ?Sized + AsRef<[u8]>> Blob<T> {
     }
 
     /// Mark the content as requested; `false` when there is nothing to
-    /// request (no blob, content known, or already requested).
+    /// request (no blob, content known, or requested in the last
+    /// [`BLOB_REQUEST_RETRY`]).
     pub fn begin_request(&mut self) -> bool {
-        if self.hash.is_none() || self.content.is_some() || self.requested {
+        let now = std::time::Instant::now();
+        let pending = self
+            .requested
+            .is_some_and(|at| now.duration_since(at) < BLOB_REQUEST_RETRY);
+        if self.hash.is_none() || self.content.is_some() || pending {
             return false;
         }
-        self.requested = true;
+        self.requested = Some(now);
         true
     }
 
@@ -87,13 +97,13 @@ impl<T: ?Sized + AsRef<[u8]>> Blob<T> {
         let mut update = BlobUpdate::default();
         if self.hash != old_hash {
             update.changed = true;
-            self.requested = false;
+            self.requested = None;
             if self.content.take().is_some() {
                 update.content_changed = true;
             }
         }
         if let Some(content) = new_content {
-            self.requested = false;
+            self.requested = None;
             let bytes = (*content).as_ref();
             let same = self.content.as_deref().is_some_and(|c| c.as_ref() == bytes);
             if !bytes.is_empty() && !same {
@@ -765,7 +775,8 @@ mod plugin_host_state_tests {
         assert!(st.user_texture(2).is_none());
 
         // Blob reply: bytes cached, the avatar itself did not change.
-        st.user_blobs.get_mut(&2).unwrap().texture.requested = true;
+        assert!(st.user_blobs.get_mut(&2).unwrap().texture.begin_request());
+        assert!(!st.user_blobs.get_mut(&2).unwrap().texture.begin_request());
         let up = st.update_user(proto::UserState {
             texture: Some(bytes.clone()),
             ..user_state(2)
@@ -778,7 +789,7 @@ mod plugin_host_state_tests {
             }
         );
         assert_eq!(st.user_texture(2).as_deref(), Some(&bytes[..]));
-        assert!(!st.user_blobs[&2].texture.requested);
+        assert!(st.user_blobs[&2].texture.requested.is_none());
         assert_eq!(
             st.users[&2].texture_hash.as_deref(),
             Some(hex_lower(&hash).as_str())

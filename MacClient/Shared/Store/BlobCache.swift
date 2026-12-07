@@ -15,6 +15,8 @@ public final class BlobCache<Key: Hashable, Value: Equatable> {
     @ObservationIgnored private var hashes: [Key: String] = [:]
     /// Keys with a fetch scheduled for after the current view update.
     @ObservationIgnored private var scheduled: Set<Key> = []
+    /// Keys a view asked for whose content is not here yet.
+    @ObservationIgnored private var wanted: Set<Key> = []
 
     public init() {}
 
@@ -24,6 +26,7 @@ public final class BlobCache<Key: Hashable, Value: Equatable> {
         let cached = values[key]
         guard let hash else { return nil }
         if let cached, hashes[key] == hash { return cached }
+        wanted.insert(key)
         if scheduled.insert(key).inserted {
             Task { @MainActor [weak self] in self?.load(key, fetch: fetch) }
         }
@@ -46,10 +49,22 @@ public final class BlobCache<Key: Hashable, Value: Equatable> {
             return
         }
         if let value {
+            wanted.remove(key)
             hashes[key] = hash
             if values[key] != value { values[key] = value }
         } else if hashes[key] != hash {
             // Replaced on the server and not here yet: free the old content now.
+            drop(key)
+        }
+    }
+
+    /// Rust says the content for `key` arrived or was dropped. Loads it only if
+    /// a view asked for it; otherwise just forgets the old content, so a change
+    /// never fetches anything nobody is looking at.
+    public func contentChanged(_ key: Key, fetch: Fetch) {
+        if wanted.contains(key) {
+            load(key, fetch: fetch)
+        } else {
             drop(key)
         }
     }
@@ -62,6 +77,7 @@ public final class BlobCache<Key: Hashable, Value: Equatable> {
     public func removeAll() {
         hashes.removeAll()
         scheduled.removeAll()
+        wanted.removeAll()
         if !values.isEmpty { values.removeAll() }
     }
 }

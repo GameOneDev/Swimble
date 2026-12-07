@@ -430,7 +430,8 @@ private struct ChatHeaderView: View {
             Divider()
 
             ScrollView(.vertical, showsIndicators: true) {
-                LazyRichDescriptionView(rawHtml: store.channelDescription(for: ch), accentTint: store.accentTint)
+                LazyRichDescriptionView(rawHtml: store.channelDescription(for: ch), accentTint: store.accentTint,
+                                        retry: { _ = store.channelDescription(for: ch) })
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

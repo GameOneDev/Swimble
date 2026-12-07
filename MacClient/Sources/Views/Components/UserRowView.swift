@@ -129,7 +129,8 @@ public struct UserRowView: View {
             Divider()
 
             ScrollView(.vertical, showsIndicators: true) {
-                LazyRichDescriptionView(rawHtml: store.comment(for: user), accentTint: store.accentTint)
+                LazyRichDescriptionView(rawHtml: store.comment(for: user), accentTint: store.accentTint,
+                                        retry: { _ = store.comment(for: user) })
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }

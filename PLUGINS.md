@@ -356,8 +356,8 @@ Visibility follows your binding: under BoundConnection only the bound id is list
 | `list(&json)` | `[{"id","title","host","port","synchronized","focused","bound","local_session"}]` |
 | `title(conn, &text)` | The window title. |
 | `request_bind(conn)` | Asks the user "Use ‹plugin› in this window?".<br>• Accepted: `SWIMBLE_EV_BINDING_CHANGED`.<br>• Declined: no event.<br>• Asking for the connection you already use: `OK` without a prompt. |
-| `get_user(conn, session, &json)` | `{"session","name","user_id","channel","hash","comment"?,"mute","deaf","self_mute","self_deaf","suppressed","priority","recording","talking","talking_state","listening","has_texture"}`. `talking_state` is the `MUMBLE_TS_*` value. |
-| `get_channel(conn, channel, &json)` | `{"id","parent","name","description"?,"position","temporary","max_users","links"}` |
+| `get_user(conn, session, &json)` | `{"session","name","user_id","channel","hash","comment"?,"mute","deaf","self_mute","self_deaf","suppressed","priority","recording","talking","talking_state","listening","has_texture"}`. `talking_state` is the `MUMBLE_TS_*` value. A long comment is fetched on demand: until it arrives, `comment` is missing and `comment_pending` is `true`. The call requests it, so call again once it changes. |
+| `get_channel(conn, channel, &json)` | `{"id","parent","name","description"?,"position","temporary","max_users","links"}`. A long description is fetched on demand the same way (`description_pending`). |
 
 #### `swimble.net` (`SwimbleNetV1`)
 

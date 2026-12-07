@@ -818,7 +818,9 @@ impl MumbleClient {
                                             None
                                         };
                                         // A description blob reply only fills the cache: no list resend.
-                                        let changed = before.as_ref() != cstate.channel_id.and_then(|cid| state.channels.get(&cid));
+                                        // Link edits also change the other channels' links.
+                                        let links_edited = !cstate.links.is_empty() || !cstate.links_add.is_empty() || !cstate.links_remove.is_empty();
+                                        let changed = links_edited || before.as_ref() != cstate.channel_id.and_then(|cid| state.channels.get(&cid));
                                         let arrived = (state.is_synced && description.content_changed).then_some(cstate.channel_id).flatten();
                                         (msg, (state.is_synced && changed).then(|| state.channels_list()), host_events, arrived)
                                     };
@@ -2758,7 +2760,6 @@ impl MumbleClient {
 }
 
 impl MumbleClient {
-    /// Mic PCM from the audio worker (see the exported `push_mic_pcm`).
     /// Cached blob content, or `None` after sending one `RequestBlob`
     /// (`(textures, comments, descriptions)`) for an announced blob.
     fn fetch_blob<T: ?Sized + AsRef<[u8]>, R>(
@@ -2782,6 +2783,7 @@ impl MumbleClient {
         None
     }
 
+    /// Mic PCM from the audio worker (see the exported `push_mic_pcm`).
     pub(crate) fn push_mic_pcm_slice(&self, samples: &[f32], target: Option<u8>) {
         {
             let state = self.state.read().unwrap();
@@ -4230,7 +4232,7 @@ mod plugin_host_tests {
             description: crate::state::Blob {
                 hash: Some("ab".into()),
                 content: Some(std::sync::Arc::from("long text")),
-                requested: false,
+                requested: None,
             },
         };
         let mut described = c.clone();

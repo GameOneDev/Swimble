@@ -22,7 +22,9 @@
 //! see no connections.
 
 use super::core::loaded_plugin;
-use crate::plugin_host::connections::{ConnId, ConnSnapshot, SnapChannel, SnapUser};
+use crate::plugin_host::connections::{
+    BlobState, ConnId, ConnSnapshot, HostConnection, SnapChannel, SnapUser,
+};
 use crate::plugin_host::ext::abi::*;
 use crate::plugin_host::ext::{ffi_status, ffi_status_buf, write_buf, HostInstance};
 use crate::plugin_host::mumble_ffi::TalkingState;
@@ -62,8 +64,15 @@ pub fn user_value(u: &SnapUser) -> Value {
     m.insert("user_id".into(), json!(u.user_id));
     m.insert("channel".into(), json!(u.channel_id));
     m.insert("hash".into(), json!(u.cert_hash));
-    if let Some(c) = u.comment.known() {
-        m.insert("comment".into(), json!(&**c));
+    match &u.comment {
+        BlobState::Known(c) => {
+            m.insert("comment".into(), json!(&**c));
+        }
+        // Fetched on demand: `get_user` requests it, a later call has it.
+        BlobState::Unsynchronized => {
+            m.insert("comment_pending".into(), json!(true));
+        }
+        BlobState::Absent => {}
     }
     m.insert("mute".into(), json!(u.is_muted));
     m.insert("deaf".into(), json!(u.is_deafened));
@@ -89,8 +98,15 @@ pub fn channel_value(c: &SnapChannel) -> Value {
     m.insert("id".into(), json!(c.id));
     m.insert("parent".into(), json!(c.parent));
     m.insert("name".into(), json!(c.name));
-    if let Some(d) = c.description.known() {
-        m.insert("description".into(), json!(&**d));
+    match &c.description {
+        BlobState::Known(d) => {
+            m.insert("description".into(), json!(&**d));
+        }
+        // Fetched on demand: `get_channel` requests it, a later call has it.
+        BlobState::Unsynchronized => {
+            m.insert("description_pending".into(), json!(true));
+        }
+        BlobState::Absent => {}
     }
     m.insert("position".into(), json!(c.position));
     m.insert("temporary".into(), json!(c.temporary));
@@ -110,6 +126,22 @@ fn conn_value(id: ConnId, snap: &ConnSnapshot, focused: bool, bound: bool) -> Va
         "bound": bound,
         "local_session": snap.local_session,
     })
+}
+
+/// Snapshot and connection of `raw` if visible to `instance`'s plugin.
+fn visible_connection(
+    instance: &HostInstance,
+    raw: i32,
+) -> Result<
+    (
+        std::sync::Arc<ConnSnapshot>,
+        std::sync::Arc<dyn HostConnection>,
+    ),
+    HostError,
+> {
+    let plugin = loaded_plugin(instance).ok_or(HostError::ConnectionNotFound)?;
+    let (_, conn) = manager().resolve_connection(&plugin, raw)?;
+    Ok((conn.snapshot(), conn))
 }
 
 /// Snapshot of `raw` if visible to `instance`'s plugin.
@@ -238,12 +270,17 @@ unsafe extern "C" fn conn_get_user(
     out_json: *mut SwimbleBuf,
 ) -> swimble_status_t {
     ffi_status_buf(host, 0, out_json, |inst, out| {
-        let snap = match visible_snapshot(inst, conn) {
+        let (snap, host_conn) = match visible_connection(inst, conn) {
             Ok(s) => s,
             Err(e) => return e.to_swimble(),
         };
         match snap.user(session) {
-            Some(u) => write_buf(out, user_value(u).to_string().as_bytes()),
+            Some(u) => {
+                if u.comment == BlobState::Unsynchronized {
+                    host_conn.request_blobs(&[session], &[]);
+                }
+                write_buf(out, user_value(u).to_string().as_bytes())
+            }
             None => SWIMBLE_NOT_FOUND,
         }
     })
@@ -256,12 +293,17 @@ unsafe extern "C" fn conn_get_channel(
     out_json: *mut SwimbleBuf,
 ) -> swimble_status_t {
     ffi_status_buf(host, 0, out_json, |inst, out| {
-        let snap = match visible_snapshot(inst, conn) {
+        let (snap, host_conn) = match visible_connection(inst, conn) {
             Ok(s) => s,
             Err(e) => return e.to_swimble(),
         };
         match snap.channel(channel) {
-            Some(c) => write_buf(out, channel_value(c).to_string().as_bytes()),
+            Some(c) => {
+                if c.description == BlobState::Unsynchronized {
+                    host_conn.request_blobs(&[], &[c.id as u32]);
+                }
+                write_buf(out, channel_value(c).to_string().as_bytes())
+            }
             None => SWIMBLE_NOT_FOUND,
         }
     })
