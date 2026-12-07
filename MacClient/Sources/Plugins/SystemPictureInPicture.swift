@@ -213,6 +213,8 @@ final class SystemPictureInPictureSession {
     private static let initialLongSide: CGFloat = 480
     /// Observes the PiP window's content view resizing.
     private var pipFrameObserver: NSObjectProtocol?
+    /// While PiP runs: keeps the source layer's geometry ours (see `enforceGeometry`).
+    private var geometryTask: Task<Void, Never>?
     private var loggedPiPTree = false
     /// Once `startPictureInPicture()` was called, how long to wait for AVKit's
     /// didStart / failedToStart before giving up.
@@ -468,6 +470,21 @@ final class SystemPictureInPictureSession {
         panel?.alphaValue = 0
         // AVKit builds the PiP window's views asynchronously.
         syncToPiPWindow()
+        // AVKit re-lays out the source layer when the stream's resolution
+        // changes (e.g. after the plugin adapts to the PiP size), leaving the
+        // picture off-centre; put it back. 4 checks a second, only while PiP
+        // runs; a check that finds nothing to fix costs a few comparisons.
+        geometryTask?.cancel()
+        geometryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, !self.ended else { return }
+                if self.sourceView?.enforceGeometry() == true {
+                    // The overlay may have been rebuilt too.
+                    self.syncToPiPWindow()
+                }
+            }
+        }
         for delay in [0.1, 0.3, 0.8, 1.5] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 MainActor.assumeIsolated { self?.syncToPiPWindow() }
@@ -519,6 +536,8 @@ final class SystemPictureInPictureSession {
         ended = true
         timeoutTask?.cancel()
         timeoutTask = nil
+        geometryTask?.cancel()
+        geometryTask = nil
         possibleObservation?.invalidate()
         possibleObservation = nil
         if let pipFrameObserver {

@@ -175,6 +175,32 @@ final class VideoSurfaceNSView: NSView {
         applyGeometry()
     }
 
+    /// Re-apply the display layer's geometry if something else changed it.
+    /// AVKit re-lays out a PiP source layer when the video's size changes,
+    /// which leaves the picture off-centre in the PiP window. Returns whether
+    /// it had to fix anything.
+    @discardableResult
+    func enforceGeometry() -> Bool {
+        let size = bounds.size
+        let expectedBounds = CGRect(x: 0, y: 0,
+                                    width: orientation.swapsAxes ? size.height : size.width,
+                                    height: orientation.swapsAxes ? size.width : size.height)
+        let expectedPosition = CGPoint(x: size.width / 2, y: size.height / 2)
+        let anchorOK = displayLayer.anchorPoint == CGPoint(x: 0.5, y: 0.5)
+        guard displayLayer.bounds != expectedBounds || displayLayer.position != expectedPosition || !anchorOK
+                || displayLayer.superlayer !== hostLayer else { return false }
+        NSLog("Swimble PiP: source layer geometry changed (bounds %@ position %@ anchor %@), restoring",
+              NSStringFromRect(displayLayer.bounds), NSStringFromPoint(displayLayer.position),
+              NSStringFromPoint(displayLayer.anchorPoint))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if displayLayer.superlayer !== hostLayer { hostLayer.addSublayer(displayLayer) }
+        if !anchorOK { displayLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5) }
+        CATransaction.commit()
+        applyGeometry()
+        return true
+    }
+
     private func applyGeometry() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
