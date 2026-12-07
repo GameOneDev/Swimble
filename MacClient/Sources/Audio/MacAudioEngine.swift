@@ -392,7 +392,7 @@ public final class MacAudioEngine: @unchecked Sendable {
     private func updateDuckingConfig(on node: AVAudioInputNode) {
         if #available(macOS 14.0, *) {
             var duckConfig = node.voiceProcessingOtherAudioDuckingConfiguration
-            duckConfig.enableAdvancedDucking = isAudioDuckingEnabled
+            duckConfig.enableAdvancedDucking = ObjCBool(isAudioDuckingEnabled)
             duckConfig.duckingLevel = isAudioDuckingEnabled ? .default : .min
             node.voiceProcessingOtherAudioDuckingConfiguration = duckConfig
         }
