@@ -1782,6 +1782,13 @@ public final class MumbleStore: MumbleEventHandler, @unchecked Sendable {
                 }
             }
             self.chatMessages.append(message)
+            // The server's own CELT warning reads as if Swimble were broken;
+            // explain what it means for this client right under it.
+            if message.senderSession == 0, message.htmlBody.contains("support the CELT codec") {
+                self.logSystemMessage("Swimble uses the Opus codec, the standard in current Mumble clients. "
+                    + "Only people whose clients send the old CELT codec can't be heard, and can't hear you; "
+                    + "everyone using Opus is unaffected.")
+            }
             if message.senderSession != 0 && message.senderSession != self.mySessionId {
                 if self.chatVisible && Self.platform.isAppActive && Self.platform.pttFocusedStore === self { self.unreadMessageCount = 0 }
                 else { self.unreadMessageCount += 1 }
